@@ -1,0 +1,889 @@
+#![forbid(unsafe_code)]
+mod backend;
+mod browser;
+mod bulk;
+mod credentials;
+mod inspector;
+mod profiles;
+mod session;
+mod tools;
+mod tunnel;
+mod ui;
+use backend::*;
+use rune::{AppSpec, Color, Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input, tok};
+use ui::*;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Page {
+    #[default]
+    Connections,
+    Browser,
+    Console,
+    Overview,
+}
+
+#[derive(Default)]
+struct State {
+    profiles: profiles::Profiles,
+    sidebar_width: f32,
+    servers_hidden: bool,
+    current: Session,
+    parked: Vec<Session>,
+    opening: Option<session::Worker>,
+    queued_server: Option<profiles::Profile>,
+    restore_scroll: Option<[f32; 2]>,
+}
+impl std::ops::Deref for State {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.current
+    }
+}
+impl std::ops::DerefMut for State {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.current
+    }
+}
+#[derive(Default)]
+struct Session {
+    active_profile: Option<profiles::Profile>,
+    server_id: u64,
+    return_page: Page,
+    inspector: inspector::Inspector,
+    tools: tools::Tools,
+    browser: browser::Browser,
+    page: Page,
+    worker: Option<session::Worker>,
+    name: String,
+    url: String,
+    db: i64,
+    stats: Stats,
+    error: Option<String>,
+    busy: bool,
+    pending: usize,
+    next_refresh: f64,
+    show_detail: bool,
+    replacing_detail: bool,
+    all_dbs: bool,
+    navigation: Option<session::Navigation>,
+    loading_key: Option<String>,
+    started: Option<std::time::Instant>,
+    slow: bool,
+    selecting: bool,
+    ignore_detail: bool,
+    batch: Option<std::sync::Arc<bulk::Progress>>,
+    ssh: bool,
+    cluster: bool,
+    notice: Option<String>,
+    committed: bool,
+    read_only: bool,
+    cache_order: std::collections::VecDeque<i64>,
+    cache: std::collections::BTreeMap<i64, session::Workspace>,
+    recent: Vec<String>,
+}
+impl State {
+    fn shutdown(&mut self, _: &mut rune::Tx) {
+        if let Some(batch) = &self.batch {
+            batch.cancel()
+        }
+        self.worker.take();
+        self.opening.take();
+        self.parked.clear();
+    }
+    fn initial() -> Self {
+        let mut s = State::default();
+        if !s.profiles.saved.is_empty() {
+            s.profiles.select(0)
+        }
+        s
+    }
+    fn can_leave(&mut self) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.inspector.dirty() {
+            self.page = Page::Browser;
+            self.error = Some("Save or discard your changes before leaving this key.".into());
+            return false;
+        }
+        true
+    }
+    fn close_inspector(&mut self) {
+        self.show_detail = false;
+        self.inspector = Default::default();
+    }
+    fn new_key(&mut self) {
+        if self.read_only {
+            self.error = Some("This connection is read only.".into());
+            return;
+        }
+        if self.can_leave() {
+            self.error = None;
+            self.page = Page::Browser;
+            self.browser.clear_selection();
+            self.inspector.create();
+            self.show_detail = true;
+        }
+    }
+    fn edit_active(&mut self) {
+        if self.busy {
+            return;
+        }
+        if let Some(active) = self.active_profile.clone() {
+            let index = self.profiles.saved.iter().position(|p| p == &active);
+            self.profile(index);
+            if index.is_none() {
+                self.profiles.load(&active, None)
+            }
+        }
+    }
+    fn previous_page(&self) -> Page {
+        match self.return_page {
+            Page::Connections => Page::Browser,
+            page => page,
+        }
+    }
+    fn close_settings(&mut self, tx: &mut rune::Tx) {
+        if !self.url.is_empty() && self.page == Page::Connections {
+            self.navigate(self.previous_page(), tx)
+        }
+    }
+    fn profile(&mut self, index: Option<usize>) {
+        if self.busy {
+            return;
+        }
+        self.browser.cancel_review();
+        if self.page != Page::Connections {
+            self.return_page = self.page
+        }
+        self.tools.cancel_confirmation();
+        self.page = Page::Connections;
+        self.error = None;
+        if let Some(i) = index {
+            self.profiles.select(i)
+        } else {
+            self.profiles.new_profile()
+        }
+    }
+    fn navigate(&mut self, page: Page, tx: &mut rune::Tx) {
+        if self.batch.is_some() {
+            return;
+        }
+        self.browser.cancel_review();
+        if page != Page::Console {
+            self.tools.cancel_confirmation()
+        }
+        if self.page == Page::Connections {
+            self.error = None;
+            tx.blur();
+        }
+        self.page = page;
+        if page == Page::Console {
+            tx.focus("command", false);
+        }
+        if page == Page::Overview {
+            self.next_refresh = 0.;
+        }
+    }
+}
+fn nav(icon: &'static rune::Icon, title: &str, active: bool) -> El {
+    interactive(
+        row()
+            .label(title)
+            .h(27.)
+            .w_full()
+            .gap(8.)
+            .px(9.)
+            .items_center()
+            .radius(5.)
+            .fill(if active { SURFACE } else { Color::TRANSPARENT }),
+    )
+    .child(glyph(icon, if active { ACCENT } else { MUTED }))
+    .child(
+        label(title, 13., if active { Color::WHITE } else { FG })
+            .truncate()
+            .grow(1.)
+            .min_w(0.),
+    )
+}
+fn databases(s: &State) -> El {
+    if s.cluster {
+        return row()
+            .items_center()
+            .h(42.)
+            .px(14.)
+            .gap(8.)
+            .child(glyph(&DB, ACCENT))
+            .child(bold("Cluster", 13., FG))
+            .child(label("db0", 12., MUTED));
+    }
+    let mut indexes: std::collections::BTreeMap<_, _> = s.stats.databases.iter().copied().collect();
+    indexes.insert(s.db, s.stats.size);
+    indexes.entry(0).or_default();
+    if s.all_dbs && !s.cluster {
+        for db in 0..16 {
+            indexes.entry(db).or_default();
+        }
+    }
+    let mut rows = col()
+        .key("dbs")
+        .w_full()
+        .px(7.)
+        .h(27. * indexes.len().min(6) as f32)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for (db, count) in indexes {
+        let selected = db == s.db;
+        rows = rows.child(
+            nav(&DB, &format!("db{db}"), selected)
+                .key(format!("db-{db}"))
+                .child(mono(
+                    count.to_string(),
+                    12.,
+                    if selected { FG } else { MUTED },
+                ))
+                .on_press(move |s: &mut State| s.choose_db(db)),
+        )
+    }
+    col()
+        .w_full()
+        .pb(9.)
+        .child(
+            row()
+                .w_full()
+                .px(16.)
+                .h(34.)
+                .items_center()
+                .child(bold("Databases", 12., MUTED))
+                .child(spacer())
+                .child(
+                    label(
+                        if s.all_dbs && !s.cluster {
+                            "Hide empty"
+                        } else {
+                            "Show all"
+                        },
+                        11.5,
+                        ACCENT,
+                    )
+                    .on_press(|s: &mut State| s.all_dbs = !s.all_dbs),
+                ),
+        )
+        .child(rows)
+}
+impl State {
+    fn width(&self) -> f32 {
+        if self.sidebar_width == 0. {
+            312.
+        } else {
+            self.sidebar_width
+        }
+    }
+    fn new_in(&mut self, prefix: &str) {
+        if self.read_only {
+            self.error = Some("This connection is read only.".into());
+            return;
+        }
+        if self.can_leave() {
+            self.page = Page::Browser;
+            self.error = None;
+            self.browser.clear_selection();
+            self.inspector.create_in(prefix);
+            self.show_detail = true;
+        }
+    }
+}
+fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
+    let active = s.active_profile.as_ref() == Some(p);
+    let live = if active {
+        Some(&s.current)
+    } else {
+        s.parked
+            .iter()
+            .find(|w| w.active_profile.as_ref() == Some(p))
+    };
+    let selected = s.page == Page::Connections && s.profiles.selected == Some(index);
+    let target = p.clone();
+    let mut name = row()
+        .items_center()
+        .pl(9.)
+        .gap(8.)
+        .grow(1.)
+        .min_w(0.)
+        .child(glyph(&SERVER, if live.is_some() { GREEN } else { MUTED }))
+        .child(
+            bold(&p.name, 13., if active { Color::WHITE } else { FG })
+                .truncate_middle()
+                .grow(1.)
+                .min_w(0.),
+        );
+    if let Some(session) = live {
+        if session.inspector.dirty() {
+            name = name.child(
+                el().size(6., 6.)
+                    .radius(3.)
+                    .fill(FOLDER_COLOR)
+                    .help("Unsaved changes"),
+            )
+        }
+        if s.width() >= 280. || p.name.chars().count() <= 12 {
+            name = name.child(mono(
+                if session.cluster {
+                    "Cluster".to_string()
+                } else {
+                    format!("db{}", session.db)
+                },
+                11.,
+                MUTED,
+            ))
+        }
+    } else if s.busy
+        && s.profiles.selected == Some(index)
+        && (s.opening.is_some() || s.url.is_empty())
+    {
+        name = name.child(label("Opening…", 11., ACCENT));
+    }
+    let edit = p.clone();
+    let mut line = interactive(
+        row()
+            .key(if active {
+                "active-connection".into()
+            } else {
+                format!("profile-{index}")
+            })
+            .label(&p.name)
+            .on_press_tx(move |s: &mut State, tx| {
+                tx.blur();
+                s.open_server(target.clone())
+            })
+            .w_full()
+            .h(30.)
+            .items_center()
+            .gap(2.)
+            .radius(5.)
+            .fill(if active {
+                SURFACE
+            } else if selected {
+                SELECTION
+            } else {
+                Color::TRANSPARENT
+            }),
+    )
+    .hover(Color::WHITE.alpha(if active { 0.04 } else { 0.055 }))
+    .child(name)
+    .child(
+        icon_button_without_hint(&PENCIL, "Connection settings", move |s| {
+            if s.busy {
+                return;
+            }
+            if active {
+                s.edit_active()
+            } else if s.profiles.saved.get(index) == Some(&edit) {
+                s.profile(Some(index))
+            } else {
+                s.profile(None);
+                s.profiles.load(&edit, None)
+            }
+        })
+        .key(if active {
+            "edit-active".to_string()
+        } else {
+            format!("edit-profile-{index}")
+        }),
+    );
+    if active {
+        line = line.child(
+            icon_button_without_hint(
+                &UNPLUG,
+                &format!("Disconnect {}", p.name),
+                State::disconnect,
+            )
+            .key("disconnect"),
+        )
+    } else if live.is_some() {
+        let other = p.clone();
+        line = line.child(
+            icon_button_without_hint(&UNPLUG, &format!("Disconnect {}", p.name), move |s| {
+                s.disconnect_other(&other)
+            })
+            .key(format!("disconnect-{index}")),
+        )
+    }
+    line
+}
+fn connections(s: &State) -> El {
+    let connected = !s.url.is_empty();
+    let mut rail = col().key("connections").w_full().grow(1.).min_h(0.);
+    let mut header = row().w_full().h(38.).px(8.).items_center().gap(5.);
+    if connected {
+        header = header.child(
+            icon_btn(
+                &MENU,
+                if s.servers_hidden {
+                    "Show servers"
+                } else {
+                    "Hide servers"
+                },
+                |s| s.servers_hidden = !s.servers_hidden,
+            )
+            .key("toggle-connection"),
+        )
+    }
+    if connected && s.servers_hidden {
+        header = header
+            .child(glyph(&SERVER, GREEN))
+            .child(bold(&s.name, 13., FG).truncate_middle().grow(1.).min_w(0.))
+            .child(
+                icon_button_without_hint(&PENCIL, "Connection settings", State::edit_active)
+                    .key("edit-active"),
+            )
+            .child(
+                icon_button_without_hint(&UNPLUG, "Disconnect", State::disconnect)
+                    .key("disconnect"),
+            );
+    } else {
+        header = header
+            .child(bold("Connections", 12., MUTED))
+            .child(spacer());
+        let count = s.parked.len() + usize::from(connected);
+        if count > 0 {
+            header = header.child(label(format!("{count} open"), 11.5, MUTED))
+        }
+        header = header
+            .child(icon_btn(&ADD, "New connection  ⌘N", |s| s.profile(None)).key("new-connection"))
+    }
+    rail = rail.child(header);
+    if !connected || !s.servers_hidden {
+        let mut rows: Vec<_> = s.profiles.saved.iter().collect();
+        for p in std::iter::once(&s.current)
+            .chain(&s.parked)
+            .filter_map(|w| w.active_profile.as_ref())
+        {
+            if !rows.contains(&p) {
+                rows.push(p)
+            }
+        }
+        let mut saved = col()
+            .key("profiles")
+            .w_full()
+            .px(7.)
+            .pb(5.)
+            .gap(1.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        if connected {
+            saved = saved.h(31. * rows.len().min(5) as f32 + 5.)
+        } else {
+            saved = saved.grow(1.).min_h(0.)
+        }
+        for (i, p) in rows.iter().enumerate() {
+            saved = saved.child(server_row(s, p, i))
+        }
+        rail = rail.child(saved);
+    }
+    if connected {
+        rail = rail
+            .child(el().w_full().h(1.).fill(LINE))
+            .child(databases(s))
+            .child(if s.batch.is_some() {
+                browser::list(s).inert()
+            } else {
+                browser::list(s)
+            });
+    }
+    rail
+}
+fn sidebar(s: &State) -> El {
+    let rail = col()
+        .key("navigator")
+        .w(s.width())
+        .h_full()
+        .fill(PANEL)
+        .border_sides([0., 1., 0., 0.], LINE)
+        .child(connections(s));
+    rail.child(
+        el().w(5.)
+            .pin(None, Some(0.), Some(0.), Some(0.))
+            .cursor(rune::Cursor::ResizeColumn)
+            .hover(ACCENT.alpha(0.3))
+            .on_drag(|s: &mut State, d, _| {
+                if d.phase == rune::Phase::Down {
+                    d.data = s.width()
+                }
+                s.sidebar_width = (d.data + d.dx).clamp(240., 390.);
+            }),
+    )
+}
+fn toolbar(s: &State) -> El {
+    let mut bar = row()
+        .window_drag()
+        .h(46.)
+        .w_full()
+        .items_center()
+        .fill(PANEL)
+        .border_sides([0., 0., 1., 0.], LINE);
+    let brand = row()
+        .w(s.width())
+        .pl(92.)
+        .pr(10.)
+        .items_center()
+        .gap(8.)
+        .child(rune::icon(&STACK, 19.).color(RED))
+        .child(bold("Redwood", 14., FG));
+    if s.url.is_empty() {
+        return bar.child(brand);
+    }
+    bar = bar
+        .child(brand)
+        .child(el().w(1.).h(20.).fill(LINE))
+        .child(el().w(13.));
+    for (page, icon, title, key) in [
+        (Page::Browser, &TREE, "Browser", "⌘1"),
+        (Page::Console, &TERM, "Console", "⌘2"),
+        (Page::Overview, &CHART, "Overview", "⌘3"),
+    ] {
+        let active = page == s.page;
+        let c = if active { FG } else { MUTED };
+        bar = bar.child(
+            interactive(
+                row()
+                    .h(29.)
+                    .items_center()
+                    .gap(7.)
+                    .px(12.)
+                    .radius(6.)
+                    .fill(if active { SURFACE } else { Color::TRANSPARENT })
+                    .label(title)
+                    .help(format!("{title}  {key}"))
+                    .on_press_tx(move |s: &mut State, tx| s.navigate(page, tx)),
+            )
+            .child(glyph(icon, if active { ACCENT } else { MUTED }))
+            .child(bold(title, 12.5, c)),
+        )
+    }
+    bar
+}
+fn status(s: &State) -> El {
+    let mut bar = row()
+        .h(25.)
+        .w_full()
+        .px(13.)
+        .gap(9.)
+        .items_center()
+        .border_sides([1., 0., 0., 0.], LINE)
+        .fill(PANEL);
+    if let Some(error) = &s.error {
+        return bar
+            .child(label(error, 12., RED).help(error).grow(1.).truncate())
+            .child(label("Dismiss", 12., FG).on_press(|s: &mut State| s.error = None));
+    }
+    let endpoint = url::Url::parse(&s.url)
+        .ok()
+        .map(|u| {
+            format!(
+                "{}:{}",
+                u.host_str().unwrap_or(""),
+                u.port().unwrap_or(6379)
+            )
+        })
+        .unwrap_or_default();
+    bar = bar
+        .child(el().size(6., 6.).radius(3.).fill(GREEN))
+        .child(mono(endpoint, 11., MUTED).truncate_middle().max_w(240.))
+        .child(label(
+            format!("db{}    /    {} keys", s.db, s.stats.size),
+            11.5,
+            FG,
+        ))
+        .child(spacer());
+    if s.ssh {
+        bar = bar.child(bold("SSH", 11.5, GREEN))
+    }
+    if let Some(msg) = &s.notice {
+        bar = bar.child(
+            label(msg, 11.5, GREEN)
+                .max_w(190.)
+                .truncate()
+                .help(msg)
+                .on_press(|s: &mut State| s.notice = None),
+        )
+    }
+    if s.read_only {
+        bar = bar.child(bold("Read only", 11.5, FOLDER_COLOR))
+    }
+    if s.slow {
+        bar = bar.child(label("Waiting for Redis…", 11.5, ACCENT))
+    }
+    if !s.stats.version.is_empty() {
+        bar = bar.child(label(
+            format!(
+                "{} clients      {} ops/s      {} memory      Redis {}",
+                s.stats.clients, s.stats.ops, s.stats.memory, s.stats.version
+            ),
+            11.5,
+            MUTED,
+        ))
+    }
+    bar
+}
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let body = match s.page {
+        Page::Connections => profiles::view(s, cx),
+        Page::Browser => browser::view(s, cx),
+        Page::Overview => tools::overview(s, cx),
+        Page::Console => tools::console(s, cx),
+    };
+    let mut root = col()
+        .instant_changes()
+        .w_full()
+        .h_full()
+        .fill(BG)
+        .child(toolbar(s))
+        .child(
+            row()
+                .grow(1.)
+                .min_h(0.)
+                .w_full()
+                .child(sidebar(s))
+                .child(col().grow(1.).min_w(0.).h_full().child(body)),
+        );
+    if !s.url.is_empty() || s.error.is_some() {
+        root = root.child(status(s))
+    }
+    root
+}
+fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    if s.batch.is_some() {
+        return true;
+    }
+    if e.is_command('n') {
+        s.profile(None);
+        return true;
+    }
+    if s.url.is_empty() {
+        return false;
+    }
+    if s.page == Page::Connections && matches!(e.key, rune::Key::Escape | rune::Key::Command('w')) {
+        s.close_settings(tx);
+        return true;
+    }
+    if s.page == Page::Browser
+        && s.show_detail
+        && inspector::document_shortcut(&mut s.inspector, e, tx)
+    {
+        return true;
+    }
+    if browser::selection::shortcut(s, e, tx) {
+        return true;
+    }
+    match e.key {
+        rune::Key::Command('f')
+            if e.mods.shift && s.page == Page::Browser && s.inspector.has_search() =>
+        {
+            tx.focus("value-find", false)
+        }
+        rune::Key::Down | rune::Key::Up if s.page == Page::Browser && tx.focused().is_none() => {
+            return browser::step(s, e, tx);
+        }
+        rune::Key::Command('1') => s.navigate(Page::Browser, tx),
+        rune::Key::Command('2') => s.navigate(Page::Console, tx),
+        rune::Key::Command('3') => s.navigate(Page::Overview, tx),
+        rune::Key::Command('f') => {
+            s.page = Page::Browser;
+            tx.focus("search", false)
+        }
+        rune::Key::Command('r') => s.refresh(),
+        rune::Key::Command('k') => {
+            s.new_key();
+            tx.focus_when_shown("new-key-name", false)
+        }
+        rune::Key::Escape if s.page == Page::Browser && s.show_detail => {
+            if s.can_leave() {
+                s.close_inspector()
+            }
+        }
+        rune::Key::Command('w') if s.page == Page::Browser && s.show_detail => {
+            if s.can_leave() {
+                if let Some(key) = s.current.inspector.key() {
+                    s.current.recent.retain(|k| k != key)
+                }
+                s.close_inspector()
+            }
+        }
+        rune::Key::Command('s') if s.show_detail && s.page == Page::Browser => inspector::save(s),
+        _ => return false,
+    }
+    true
+}
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--store-password") {
+        if let Err(e) = profiles::store_from_stdin() {
+            eprintln!("{e:#}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    let spec = AppSpec {
+        #[cfg(debug_assertions)]
+        scenes: &[
+            ("browser", preview),
+            ("long-servers", long_servers),
+            ("narrow-servers", |s| {
+                long_servers(s);
+                s.sidebar_width = 240.
+            }),
+            ("wide-servers", |s| {
+                long_servers(s);
+                s.sidebar_width = 390.
+            }),
+            ("settings", |s| {
+                preview(s);
+                s.edit_active()
+            }),
+            ("selection", |s| {
+                preview(s);
+                browser::selection::preview(s)
+            }),
+            ("grid", |s| {
+                preview(s);
+                s.close_inspector();
+                s.recent.clear()
+            }),
+            ("create", |s| {
+                preview(s);
+                s.new_key()
+            }),
+            ("console", |s| {
+                preview(s);
+                s.page = Page::Console
+            }),
+            ("overview", |s| {
+                preview(s);
+                tools::preview_metrics(s, false)
+            }),
+            ("hover", |s| {
+                preview(s);
+                tools::preview_metrics(s, true)
+            }),
+        ],
+        families: ("system-ui, Inter", "ui-monospace, Menlo"),
+        min_size: Some((1080., 640.)),
+        setup: Some(|s: &mut State, wake| s.worker = Some(session::Worker::spawn(wake))),
+        poll: Some(State::poll),
+        on_key: Some(shortcut),
+        ..AppSpec::new("Redwood", (1300., 810.), State::initial, view)
+    };
+    rune::App::new(spec)
+        .on_close(State::shutdown)
+        .on_quit(State::shutdown)
+        .chrome(rune::Chrome {
+            traffic_lights: Some((15., 16.)),
+            drag_regions: true,
+            ..Default::default()
+        })
+        .run();
+}
+
+#[cfg(debug_assertions)]
+fn long_servers(s: &mut State) {
+    preview(s);
+    let make = |prefix: &str, suffix: &str, len: usize| {
+        let middle = "booking-production-services-replication-group-europe-west-cache-";
+        let host = format!(
+            "{prefix}{}{suffix}",
+            &middle.repeat(2)[..len - prefix.len() - suffix.len()]
+        );
+        profiles::Profile {
+            name: host.clone(),
+            url: format!("redis://{host}:6379/0"),
+            read_only: false,
+            ssh: None,
+        }
+    };
+    let active = make("prod-", "-primary.eu1", 50);
+    let other = make("prod-", "-replica.eu2", 100);
+    s.name = active.name.clone();
+    s.url = active.url.clone();
+    s.active_profile = Some(active.clone());
+    s.parked.push(Session {
+        page: Page::Browser,
+        name: other.name.clone(),
+        url: other.url.clone(),
+        active_profile: Some(other.clone()),
+        cluster: true,
+        ..Default::default()
+    });
+    s.profiles.saved = vec![active, other, make("staging-", "-cache.eu3", 75)];
+}
+
+#[cfg(debug_assertions)]
+fn preview(s: &mut State) {
+    s.profiles.saved.clear();
+    s.name = "Development".into();
+    s.url = "redis://localhost".into();
+    let profile = profiles::Profile {
+        name: s.name.clone(),
+        url: s.url.clone(),
+        read_only: false,
+        ssh: None,
+    };
+    s.active_profile = Some(profile.clone());
+    s.profiles.saved = vec![
+        profile,
+        profiles::Profile {
+            name: "Staging".into(),
+            url: "redis://staging".into(),
+            read_only: true,
+            ssh: None,
+        },
+    ];
+    s.page = Page::Browser;
+    s.stats = Stats {
+        cluster: false,
+        size: 5428,
+        clients: 12,
+        memory: "4.8M".into(),
+        version: "8.0.2".into(),
+        databases: vec![(0, 5428), (1, 209), (4, 125)],
+        ..Default::default()
+    };
+    s.current.tools.sample(&s.current.stats);
+    s.next_refresh = 60.;
+    s.recent = vec!["account:0019".into(), "billing:0065".into()];
+    let kinds = ["hash", "string", "list", "zset", "set", "stream"];
+    let keys = (0..240)
+        .map(|i| Key {
+            name: format!(
+                "{}:{:04}",
+                ["account", "billing", "cache", "jobs", "mail", "session"][i / 40],
+                i + 19
+            ),
+            kind: kinds[i % 6].into(),
+            ttl: Some(if i % 4 == 0 { 3600 } else { -1 }),
+            memory: Some((150 + i * 215) as u64),
+        })
+        .collect();
+    s.browser.merge(keys, 123);
+    s.browser.reveal("account:0019");
+    s.inspector.load(Detail {
+        key: "account:0019".into(),
+        memory: Some(150),
+        kind: "hash".into(),
+        ttl: 3600,
+        len: 5,
+        rows: [
+            ("id", "19"),
+            ("name", "Mira"),
+            ("plan", "Developer"),
+            ("active", "true"),
+            ("region", "eu-west-1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect(),
+        next: None,
+    });
+    s.show_detail = true;
+}
