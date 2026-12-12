@@ -679,11 +679,6 @@ fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         return true;
     }
     match e.key {
-        rune::Key::Command('f')
-            if e.mods.shift && s.page == Page::Browser && s.inspector.has_search() =>
-        {
-            tx.focus("value-find", false)
-        }
         rune::Key::Down | rune::Key::Up if s.page == Page::Browser && tx.focused().is_none() => {
             return browser::step(s, e, tx);
         }
@@ -729,6 +724,10 @@ fn main() {
         #[cfg(debug_assertions)]
         scenes: &[
             ("browser", preview),
+            ("large-json", |s| {
+                preview(s);
+                inspector::preview_json(s);
+            }),
             ("long-servers", long_servers),
             ("narrow-servers", |s| {
                 long_servers(s);

@@ -1527,12 +1527,12 @@ mod tests {
         settle(&mut rt);
         click(&mut rt, &format!("k:{}", keys[0]));
         assert_eq!(rt.state.inspector.original().len(), data.len());
-        click(&mut rt, "edit-0");
+        click(&mut rt, "edit-value");
         rt.paste("new");
         settle(&mut rt);
         click(&mut rt, "save-value");
         let edited = redis::cmd("GET").arg(&keys[0]).query::<String>(&mut conn)?;
-        assert!(edited.ends_with("tail") && edited.contains("new"));
+        assert!(edited.strip_prefix("new") == Some(data.as_str()));
         rt.physical_input(rune::PhysicalInput::Modifiers(rune::Mods {
             shift: true,
             ..Default::default()

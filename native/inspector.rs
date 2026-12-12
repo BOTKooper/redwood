@@ -38,7 +38,6 @@ const EDIT_LIMIT: usize = 32 * 1024;
 // boundaries are derived from offsets, not a document-wide line index.
 const BLOCK: usize = 768;
 struct Chunk {
-    range: std::ops::Range<usize>,
     editing: bool,
     select_all: bool,
 
@@ -100,7 +99,6 @@ impl Chunk {
     fn new(source: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         Self {
-            range: block_range(source, 0),
             editing: false,
             select_all: false,
 
@@ -157,8 +155,7 @@ impl Chunk {
         {
             return Err("Enter complete hexadecimal byte pairs.".into());
         }
-        let mut result = source.to_owned();
-        result.replace_range(self.range.clone(), draft);
+        let mut result = format!("{}{draft}", &source[..prefix(source)]);
         if !binary
             && !source.starts_with("text:")
             && (result.starts_with("hex:") || result.starts_with("text:"))
@@ -282,8 +279,12 @@ impl Inspector {
         (self.mode != Mode::Create && !self.detail.kind.is_empty()).then_some(&self.detail.key)
     }
 
-    pub fn has_search(&self) -> bool {
-        self.chunk.as_ref().is_some_and(|c| !c.editing)
+    fn draft_changed(&mut self) {
+        self.copied = None;
+        if let Some(c) = &mut self.chunk {
+            c.hit = None;
+            c.message.clear();
+        }
     }
     pub fn original(&self) -> &str {
         let index = match self.mode {
@@ -300,7 +301,8 @@ impl Inspector {
     }
     pub fn dirty(&self) -> bool {
         if let Some(chunk) = &self.chunk {
-            return chunk.editing && self.original()[chunk.range.clone()] != self.value.text;
+            let source = chunk.displayed(self.original());
+            return chunk.editing && source[prefix(source)..] != self.value.text;
         }
         match self.mode {
             Mode::Create => {
@@ -779,8 +781,11 @@ fn code(i: &Inspector, source: &str, readonly: bool, json: bool, cx: &Cx<State>)
             .caret(ACCENT, ACCENT.alpha(0.25))
             .placeholder("Enter a value", MUTED)
             .on_edit(|s: &mut State| &mut s.inspector.value)
-            .on_input_change(|s: &mut State, _| s.inspector.copied = None)
-            .on_submit(|s: &mut State, _| s.inspector.value.insert("\n"))
+            .on_input_change(|s: &mut State, _| s.inspector.draft_changed())
+            .on_submit(|s: &mut State, _| {
+                s.inspector.value.insert("\n");
+                s.inspector.draft_changed();
+            })
     };
     if json && source.len() <= 65536 {
         field = field.spans(highlight(source));
@@ -860,36 +865,40 @@ fn toggle_json(s: &mut State, tx: &mut rune::Tx) {
     tx.wake_after(std::time::Duration::from_millis(32));
 }
 
-fn edit_block(s: &mut State, idx: usize, tx: &mut rune::Tx) {
+fn edit_document(s: &mut State, tx: &mut rune::Tx) {
     let i = &mut s.current.inspector;
     let Some(c) = &i.chunk else { return };
     if s.current.read_only
-        || c.pretty
         || c.formatting.is_some()
         || c.editing
         || matches!(i.detail.kind.as_str(), "set" | "stream")
     {
         return;
     }
-    let source = i.original();
-    let range = block_range(source, idx);
-    if range.is_empty() {
-        return;
-    }
-    let mut draft = TextEdit::new(&source[range.clone()]);
-    if let Some(hit) = &c.hit
-        && range.contains(&hit.start)
-    {
-        draft.anchor = hit.start - range.start;
-        draft.focus = hit.end.min(range.end) - range.start;
-    }
+    let source = c.displayed(i.original());
+    let skip = prefix(source);
+    let mut draft = TextEdit::new(&source[skip..]);
+    let hit = c.hit.clone().unwrap_or(skip..skip);
+    draft.set_selection(hit.start - skip, hit.end - skip);
     i.value = draft;
     let c = i.chunk.as_mut().unwrap();
-    c.range = range;
     c.select_all = false;
     c.editing = true;
+    c.hit = None;
+    c.message.clear();
     i.copied = None;
     tx.focus("value-editor", false);
+}
+
+fn cancel_document(s: &mut State) {
+    let i = &mut s.current.inspector;
+    if let Some(c) = &mut i.chunk {
+        c.editing = false;
+        c.hit = None;
+        c.message.clear();
+        i.value = TextEdit::default();
+        s.error = None;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -901,8 +910,12 @@ enum Seek {
 fn seek(s: &mut State, tx: &mut rune::Tx, direction: Seek) {
     let i = &mut s.current.inspector;
     let Some(c) = &i.chunk else { return };
-    let text = c.displayed(i.original());
-    let skip = prefix(text);
+    let text = if c.editing {
+        &i.value.text
+    } else {
+        c.displayed(i.original())
+    };
+    let skip = if c.editing { 0 } else { prefix(text) };
     let query = &i.find.text;
     let hit = match direction {
         Seek::Byte => {
@@ -937,8 +950,10 @@ fn seek(s: &mut State, tx: &mut rune::Tx, direction: Seek) {
     };
     let message = match &hit {
         Some(h) => {
-            let idx = block_at(text, h.start);
-            tx.scroll_center_in_instant("large-view", format!("block-{idx}/needle"));
+            if !c.editing {
+                let idx = block_at(text, h.start);
+                tx.scroll_center_in_instant("large-view", format!("block-{idx}/needle"));
+            }
             format!("Byte {}", (h.start - skip) / if skip == 4 { 2 } else { 1 })
         }
         None if matches!(direction, Seek::Byte) => "Offset out of range".into(),
@@ -946,6 +961,12 @@ fn seek(s: &mut State, tx: &mut rune::Tx, direction: Seek) {
         None => "No matches".into(),
     };
     let c = i.chunk.as_mut().unwrap();
+    if c.editing
+        && let Some(h) = &hit
+    {
+        i.value.set_selection(h.start, h.end);
+        tx.focus("value-editor", false);
+    }
     c.hit = hit;
     c.message = message;
 }
@@ -954,6 +975,11 @@ fn seek(s: &mut State, tx: &mut rune::Tx, direction: Seek) {
 // selection and painting, but use the actual document for Select All → Copy.
 pub fn document_shortcut(i: &mut Inspector, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     let Some(c) = &mut i.chunk else { return false };
+    if e.is_command('f') && !e.mods.shift {
+        i.find.set_selection(0, i.find.text.len());
+        tx.focus("value-find", false);
+        return true;
+    }
     if c.editing || tx.focused().is_some() {
         return false;
     }
@@ -983,6 +1009,37 @@ pub fn document_shortcut(i: &mut Inspector, e: &rune::KeyEvent, tx: &mut rune::T
     true
 }
 
+#[cfg(debug_assertions)]
+pub fn preview_json(s: &mut State) {
+    let regions = [
+        ("Oceania", "Sydney", "AUD"),
+        ("Europe", "Rīga", "EUR"),
+        ("Asia", "Tokyo", "JPY"),
+    ];
+    let entries: Vec<_> = (0..640).map(|id| {
+        let (region, city, currency) = regions[id % regions.len()];
+        serde_json::json!({"id": id + 1, "region": region, "city": city, "currency": currency, "enabled": id % 4 != 0})
+    }).collect();
+    let data = serde_json::to_string(&entries).unwrap();
+    let formatted = serde_json::to_string_pretty(&entries).unwrap();
+    let start = formatted.find("Rīga").unwrap();
+    s.recent.insert(0, "account:0020".into());
+    s.inspector.load(Detail {
+        key: "account:0020".into(),
+        kind: "string".into(),
+        ttl: -1,
+        len: data.len() as u64,
+        rows: vec![(String::new(), data)],
+        ..Default::default()
+    });
+    let c = s.inspector.chunk.as_mut().unwrap();
+    c.formatted = Some(formatted);
+    c.set_pretty(true);
+    c.hit = Some(start..start + "Rīga".len());
+    c.message = format!("Byte {start}");
+    s.inspector.find = TextEdit::new("Rīga");
+}
+
 fn document_row(s: &State, index: usize) -> El {
     let i = &s.inspector;
     let Some(c) = &i.chunk else { return el() };
@@ -998,6 +1055,11 @@ fn document_row(s: &State, index: usize) -> El {
         .grow(1.)
         .wrap_anywhere()
         .selectable(true);
+    // A final newline lays out an empty line whose contents are in the next
+    // block. Keep the newline selectable, but let that block occupy the line.
+    if range.end < source.len() && value.ends_with('\n') {
+        body = body.mb(-LEADING);
+    }
     if c.json {
         body = body.spans(highlight(value))
     }
@@ -1014,24 +1076,12 @@ fn document_row(s: &State, index: usize) -> El {
         body = body.text_highlight(mark);
     }
     let byte = (range.start - prefix(source)) / if source.starts_with("hex:") { 2 } else { 1 };
-    let mut gutter = col()
+    let gutter = col()
         .w(84.)
         .items_end()
         .gap(4.)
         .pr(10.)
         .child(mono(byte.to_string(), 11., MUTED).mt(3.));
-    if !s.read_only
-        && !c.pretty
-        && c.formatting.is_none()
-        && !matches!(i.detail.kind.as_str(), "set" | "stream")
-    {
-        gutter = gutter.child(
-            action("Edit", ACCENT, |_| {})
-                .key(format!("edit-{index}"))
-                .help("Edit the bytes in this block")
-                .on_press_tx(move |s: &mut State, tx| edit_block(s, index, tx)),
-        );
-    }
     row()
         .w_full()
         .items_start()
@@ -1041,7 +1091,7 @@ fn document_row(s: &State, index: usize) -> El {
         .child(body)
 }
 
-fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>) -> El {
+fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El {
     let source = i.original();
     let mut tools = row()
         .w_full()
@@ -1058,36 +1108,6 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>) -> El {
         .gap(8.)
         .border_sides([1., 0., 0., 0.], LINE);
     let frame = col().w_full().grow(1.).min_h(0.);
-    if c.editing {
-        let unit = if source.starts_with("hex:") { 2 } else { 1 };
-        let start = (c.range.start - prefix(source)) / unit;
-        let end = (c.range.end - prefix(source)) / unit;
-        tools = tools.child(bold("Editing", 12., FG)).child(mono(
-            format!("Bytes {start}–{}", end - 1),
-            12.,
-            MUTED,
-        ));
-        bottom = bottom
-            .child(label("Changes apply to this range only.", 12., MUTED))
-            .child(spacer())
-            .child(button("Cancel", |_| {}).on_press_tx(|s: &mut State, tx| {
-                let i = &mut s.current.inspector;
-                let block = block_at(i.original(), i.chunk.as_ref().unwrap().range.start);
-                i.chunk.as_mut().unwrap().editing = false;
-                i.value = TextEdit::default();
-                s.error = None;
-                tx.scroll_key_to(format!("block-{block}"), 0.);
-            }))
-            .child(
-                primary("Save range", save)
-                    .key("save-value")
-                    .disabled(!i.dirty()),
-            );
-        return frame
-            .child(tools)
-            .child(code(i, &i.value.text, false, false, cx))
-            .child(bottom);
-    }
     tools = tools
         .child(
             input("value-find", &i.find, "Find in value", |s| {
@@ -1114,6 +1134,34 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>) -> El {
                 .label("Next match")
                 .on_press_tx(|s: &mut State, tx| seek(s, tx, Seek::Next)),
         );
+    if c.editing {
+        tools = tools.child(copy(i, "Copy draft"));
+        bottom = bottom
+            .child(label(
+                if c.pretty {
+                    "Saving writes formatted JSON"
+                } else {
+                    "Editing value"
+                },
+                12.,
+                MUTED,
+            ))
+            .child(label(&c.message, 12., MUTED).truncate().grow(1.).min_w(0.))
+            .child(button("Cancel", cancel_document).key("cancel-value"))
+            .child(primary("Save", save).key("save-value").disabled(!i.dirty()));
+        return frame
+            .child(tools)
+            .child(code(i, &i.value.text, false, c.json, cx))
+            .child(bottom);
+    }
+    if !readonly {
+        tools = tools.child(
+            button("Edit", |_| {})
+                .key("edit-value")
+                .on_press_tx(edit_document)
+                .disabled(c.formatting.is_some()),
+        );
+    }
     if c.json {
         tools = tools.child(
             action(
@@ -1256,7 +1304,7 @@ fn editor(i: &Inspector, cx: &Cx<State>, read_only: bool) -> El {
         );
     }
     if let Some(c) = &i.chunk {
-        return body.child(chunk_editor(i, c, cx));
+        return body.child(chunk_editor(i, c, cx, readonly));
     }
     if kind == "zset" && !readonly {
         body = body
@@ -1708,7 +1756,6 @@ mod tests {
             assert!(!i.dirty());
             assert!(i.value.text.is_empty());
             let c = i.chunk.as_mut().unwrap();
-            c.range = block_range(&source, 1);
             let n = (source.len() - prefix(&source)).div_ceil(BLOCK);
             for idx in 0..n {
                 let range = block_range(&source, idx);
@@ -1716,13 +1763,112 @@ mod tests {
                 assert!(source.get(range).is_some());
             }
             c.editing = true;
-            let draft = &source[c.range.clone()];
+            let draft = &source[prefix(&source)..];
             assert_eq!(c.replace(&source, draft).unwrap(), source);
             if source.starts_with("hex:") {
                 assert!(c.replace(&source, "ff0").is_err());
                 assert!(c.replace(&source, "zz").is_err());
             }
         }
+    }
+
+    #[test]
+    fn large_document_shortcuts_spacing_and_editing() {
+        let line =
+            "  {\"Title\": \"Oceania\", \"TitleES\": \"Oceanía\", \"TitleDE\": \"Ozeanien\"},\n";
+        let data = format!("[\n{}  {{}}\n]", line.repeat(500));
+        let mut state = State {
+            current: Session {
+                page: Page::Browser,
+                url: "redis://localhost".into(),
+                show_detail: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.inspector.load(Detail {
+            key: "json".into(),
+            kind: "string".into(),
+            len: data.len() as u64,
+            rows: vec![(String::new(), data.clone())],
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::view,
+            (1280., 760.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        rt.on_key = Some(crate::shortcut);
+        rt.frame(0.);
+        let command = |rt: &mut rune::Runtime<State>, ch, shift| {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command(ch),
+                mods: rune::Mods {
+                    cmd: true,
+                    shift,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.016);
+        };
+        let click = |rt: &mut rune::Runtime<State>, key| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+        };
+        let boundary = block_boundary(&data, 1);
+        let height = rt.presented("block-1").unwrap().0[1] - rt.presented("block-0").unwrap().0[1];
+        assert_eq!(height, data[..boundary].lines().count() as f32 * LEADING);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let [x, y, _, _] = rt.presented("value-block-0").unwrap().0;
+        rt.pointer_down(x + 4., y + 9.);
+        rt.pointer_up(x + 4., y + 9.);
+        rt.frame(0.016);
+        command(&mut rt, 'a', false);
+        command(&mut rt, 'c', false);
+        assert!(clipboard.text().unwrap().as_str() == data);
+        command(&mut rt, 'f', false);
+        rt.paste("Oceanía");
+        rt.frame(0.016);
+        assert_eq!(rt.state.inspector.find.text, "Oceanía");
+        click(&mut rt, "next-match");
+        click(&mut rt, "edit-value");
+        assert_eq!(rt.state.inspector.value.selected(), "Oceanía");
+        assert!(rt.state.inspector.value.text == data);
+        rt.state
+            .inspector
+            .value
+            .set_selection(boundary - 2, boundary + 2);
+        rt.paste("changed");
+        rt.frame(0.016);
+        let mut expected = data.clone();
+        expected.replace_range(boundary - 2..boundary + 2, "changed");
+        assert!(rt.state.inspector.value.text == expected);
+        assert!(rt.state.inspector.dirty());
+        command(&mut rt, 'f', false);
+        assert!(rt.state.inspector.find.focused);
+        rt.paste("changed");
+        rt.frame(0.016);
+        click(&mut rt, "next-match");
+        assert_eq!(rt.state.inspector.value.selected(), "changed");
+        click(&mut rt, "cancel-value");
+        assert!(!rt.state.inspector.dirty());
+        assert!(rt.state.inspector.original() == data);
+        command(&mut rt, 'f', true);
+        assert!(rt.state.browser.search.focused);
+        rt.update(|s, _| s.read_only = true);
+        rt.frame(0.016);
+        assert!(rt.find("edit-value").is_none());
+        rt.update(|s, _| s.close_inspector());
+        rt.frame(0.016);
+        command(&mut rt, 'f', false);
+        assert!(rt.state.browser.search.focused);
     }
 
     #[test]
@@ -1854,7 +2000,7 @@ mod tests {
         );
     }
     #[test]
-    fn formatting_is_a_read_only_view_over_the_original() {
+    fn formatting_preserves_the_original_until_an_edited_draft_is_saved() {
         let mut s = State::default();
         let data = format!(
             "[{}{}]",
@@ -1877,6 +2023,13 @@ mod tests {
         let c = s.inspector.chunk.as_ref().unwrap();
         assert!(c.pretty);
         assert!(c.displayed(&data).contains("\n    \"id\": 123"));
+        assert!(!s.inspector.dirty());
+        edit_document(&mut s, &mut tx);
+        assert!(s.inspector.value.text.contains("\n    \"id\": 123"));
+        assert!(!s.inspector.dirty());
+        s.inspector.value.insert(" ");
+        assert!(s.inspector.dirty());
+        cancel_document(&mut s);
         assert!(!s.inspector.dirty());
         toggle_json(&mut s, &mut tx);
         assert_eq!(s.inspector.original(), data);

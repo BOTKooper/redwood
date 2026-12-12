@@ -2,9 +2,21 @@
 
 A personal Redis desktop client built with Rust and [Rune](https://github.com/anomalyco/rune). The active implementation lives in [native](native).
 
+![Redwood browsing a Redis hash with the namespace tree and open key tabs](docs/browser.png)
+
 ## Install on Apple Silicon
 
 Download the DMG from [GitHub Releases](https://github.com/BOTKooper/redwood/releases/latest), open it and drag Redwood to Applications. Builds are ad hoc signed and not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch attempt.
+
+## Screenshots
+
+**Inspect a large JSON value.** Press ⌘F to search the value or ⇧⌘F to filter keys. Choose **Edit** to work on the whole document.
+
+![Formatted JSON with a highlighted search match for Rīga](docs/large-json.png)
+
+**Inspect server activity.** Hover over a chart to see the key count, memory use, command rate and client count at the same instant.
+
+![Overview with a point in time selected across four charts and Redis server information below](docs/overview.png)
 
 ## Run on macOS
 
@@ -45,14 +57,15 @@ For Redis Cluster, connect to a seed on db0. The client uses INFO and CLUSTER SL
 - Copy names, set or remove expiry, or delete the selection. Writes require confirmation and run in batches. Stop prevents later batches from starting. Completed changes remain applied. Check the result count and refresh after a network failure before retrying.
 - The tab strip keeps up to four recent keys per database. A key is read again when reopened. Click a collection row to inspect it. The collection filter applies to the current page.
 - Strings, hashes, sets, sorted sets, lists and streams have native views. Formatting JSON edits a draft. Saving a string keeps its TTL. Rename refuses to overwrite a destination. Key deletion and entry removal require confirmation. When editing an existing string, hash field, list entry or sorted-set score, Redwood checks that the original value still matches before applying the edit.
-- The editor represents binary data as `hex:00ff`. Prefix literal values starting with `hex:` or `text:` with `text:`. Redwood fetches the complete string into memory. Above 32 KiB, scroll through the document, search, jump to a byte offset or edit a range. The formatted large JSON view preserves the raw data. **Export** writes the original string bytes, excluding unsaved edits. Very large documents, especially binary values and formatted JSON, can use several times their Redis size in memory.
+- The editor represents binary data as `hex:00ff`. Prefix literal values starting with `hex:` or `text:` with `text:`. Redwood fetches the complete string into memory. Above 32 KiB, scroll through the document, search, jump to a byte offset or choose **Edit** for a full draft. Formatting is a preview until you edit and save. Saving from the formatted view writes the formatted JSON. **Export** writes the original string bytes, excluding unsaved edits. Very large documents, especially binary values and formatted JSON, can use several times their Redis size in memory.
 - The console supports Tab completion for commands and loaded keys. Quote arguments containing spaces. Recognized destructive commands ask for confirmation. Other commands, including scripts, execute on Return. Each command gets a fresh connection to the selected database, so transactions and subscriptions do not span commands. History is held in memory. Long replies have a shortened preview and Copy takes up to 256 KiB.
 - Overview samples server metrics every three seconds while visible. Hover over any chart to inspect all four readings at that local time. Move away to resume live values. TTL countdowns are local estimates. Reload to see changes made by another client.
 
 | Shortcut | Action |
 | --- | --- |
 | ⌘1 / ⌘2 / ⌘3 | Browser / Console / Overview |
-| ⌘F / ⇧⌘F | Focus key search / search a large value |
+| ⌘F | Search the open large value or its draft, otherwise filter keys |
+| ⇧⌘F | Filter keys even when viewing a large value |
 | ⌘A / ⌘C | Select all loaded table results / copy selected names |
 | Shift + ↑ / ↓ | Extend selection |
 | Delete | Review deletion of selected keys |
@@ -76,4 +89,4 @@ cargo clippy --all-targets -- -D warnings
 cargo run -- --scene browser --snap /tmp/redwood.png
 ```
 
-The debug build includes synthetic browser, grid, selection, settings, create, console and overview scenes for Rune layout checks. Release builds omit them.
+The debug build includes synthetic browser, large-json, grid, selection, settings, create, console and overview scenes for Rune layout checks. Release builds omit them.

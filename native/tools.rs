@@ -895,15 +895,21 @@ pub fn preview_metrics(s: &mut State, hover: bool) {
     s.page = Page::Overview;
     s.tools.samples.clear();
     for i in 0..24 {
-        s.stats.ops = 10 + (i * 17) % 19;
+        let activity = [
+            9, 12, 14, 11, 12, 18, 19, 17, 15, 25, 30, 21, 17, 16, 20, 19, 15, 13, 14, 20, 23, 21,
+            21, 24,
+        ][i];
+        let bytes = 5_000_000 + i * 9400 + activity * 8000;
+        s.stats.size = 5359 + i as u64 * 3;
+        s.stats.clients = 6 + activity as u64 / 4;
+        s.stats.ops = activity as u64 * 45;
+        s.stats.memory = format!("{:.2}M", bytes as f64 / 1048576.);
         s.stats.info = format!(
-            "# Memory\r\nused_memory:{}\r\n# Stats\r\ninstantaneous_ops_per_sec:{}\r\n",
-            5000000 + (i * 13) % 31 * 10000,
-            s.stats.ops
-        );
-        s.stats.memory = format!(
-            "{:.2}M",
-            (5000000 + (i * 13) % 31 * 10000) as f64 / 1048576.
+            "# Server\r\nredis_version:8.0.2\r\nredis_mode:standalone\r\ntcp_port:6379\r\nuptime_in_days:14\r\n\
+             # Clients\r\nconnected_clients:{}\r\nblocked_clients:0\r\n\
+             # Memory\r\nused_memory:{bytes}\r\nused_memory_human:{}\r\nmaxmemory_policy:allkeys-lru\r\n\
+             # Stats\r\ninstantaneous_ops_per_sec:{}\r\n",
+            s.stats.clients, s.stats.memory, s.stats.ops
         );
         s.current.tools.sample(&s.current.stats);
         s.tools.samples.back_mut().unwrap().time -= chrono::Duration::seconds((23 - i as i64) * 3);
