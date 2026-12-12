@@ -213,7 +213,7 @@ impl Node {
     fn connection(&mut self) -> Result<&mut Connection> {
         Ok(match &mut self.conn {
             Some(c) => c,
-            None => self.conn.insert(open(&self.client)?),
+            slot @ None => slot.insert(open(&self.client)?),
         })
     }
 
