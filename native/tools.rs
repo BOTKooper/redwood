@@ -753,33 +753,42 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
     strip
 }
 
+fn info_rows<'a>(
+    info: &'a str,
+    query: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {
+    let mut section = "";
+    info.lines().filter_map(move |line| {
+        if let Some(name) = line.strip_prefix("# ") {
+            section = name;
+            return None;
+        }
+        let (field, value) = line.split_once(':')?;
+        if !query.is_empty()
+            && !line.to_lowercase().contains(query)
+            && !section.to_lowercase().contains(query)
+        {
+            return None;
+        }
+        Some((section, field, value))
+    })
+}
+
 fn info_table(s: &State) -> El {
     let query = s.tools.filter.text.trim().to_lowercase();
     let mut list = col()
         .key("server-info")
+        .selection_group(true)
         .grow(1.0)
         .w_full()
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let mut section = "";
-    let mut heading = true;
+    let mut previous = "";
     let mut count = 0;
-    for line in s.stats.info.lines() {
-        if let Some(name) = line.strip_prefix("# ") {
-            section = name;
-            heading = true;
-            continue;
-        }
-        let Some((field, value)) = line.split_once(':') else {
-            continue;
-        };
-        if !query.is_empty()
-            && !line.to_lowercase().contains(&query)
-            && !section.to_lowercase().contains(&query)
-        {
-            continue;
-        }
+    for (section, field, value) in info_rows(&s.stats.info, &query) {
+        let heading = section != previous;
+        previous = section;
         if heading && !section.is_empty() {
             list = list.child(
                 row()
@@ -791,7 +800,6 @@ fn info_table(s: &State) -> El {
                     .sticky_top(0.)
                     .child(bold(section, 12.0, FG)),
             );
-            heading = false;
         }
         list = list.child(
             row()
@@ -922,6 +930,78 @@ pub fn preview_metrics(s: &mut State, hover: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn info_drag_copies_cells_in_table_order() {
+        let wrapped = "x".repeat(65);
+        for (field, dx, dy, expected) in [
+            ("redis_version", 110., 0., "redis_version".to_owned()),
+            ("redis_version", 500., 0., "redis_version\t8.8.0".to_owned()),
+            (
+                "redis_version",
+                500.,
+                26.,
+                "redis_version\t8.8.0\noperating_system\tmacOS".to_owned(),
+            ),
+            (
+                wrapped.as_str(),
+                500.,
+                42.,
+                format!("{wrapped}\t8.8.0\noperating_system\tmacOS"),
+            ),
+        ] {
+            let mut s = State {
+                current: Session {
+                    page: Page::Overview,
+                    url: "redis://localhost".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            s.stats.info = format!("# Server\r\n{field}:8.8.0\r\noperating_system:macOS\r\n");
+            let mut rt =
+                rune::Runtime::new(s, crate::view, (1170., 740.), rune::Env::new(true, 1.));
+            let cb = rune::clipboard::memory();
+            rt.use_clipboard(&cb);
+            rt.frame(0.);
+            rt.frame(0.016);
+            let [x, y, _, _] = rt.presented("server-info").unwrap().0;
+            let start = x + 16.;
+            let first = y + 41.;
+            rt.pointer_down(start, first);
+            rt.pointer_move(x + dx, first + dy);
+            rt.frame(0.016);
+            rt.pointer_up(x + dx, first + dy);
+            rt.frame(0.016);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Command('c'),
+                mods: rune::Mods {
+                    cmd: true,
+                    ..Default::default()
+                },
+            });
+            rt.frame(0.016);
+            assert_eq!(cb.text().unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn info_rows_keep_sections_and_literal_values() {
+        let raw = "# Server\r\nlistener0:name=tcp,bind=::1\r\nconfig_file:\r\n# Clients\r\nconnected_clients:2\r\n";
+        assert_eq!(
+            info_rows(raw, "server").collect::<Vec<_>>(),
+            [
+                ("Server", "listener0", "name=tcp,bind=::1"),
+                ("Server", "config_file", "")
+            ]
+        );
+        assert_eq!(info_rows(raw, "tcp").count(), 1);
+        assert_eq!(
+            info_rows(raw, "clients").next(),
+            Some(("Clients", "connected_clients", "2"))
+        );
+        assert_eq!(info_rows(raw, "missing").count(), 0);
+    }
 
     #[test]
     fn overview_scrubs_all_metrics_and_restores_live_values() {
