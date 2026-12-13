@@ -523,25 +523,49 @@ fn separator() -> El {
     el().w(1.).h(13.).fill(LINE)
 }
 
-fn header(i: &Inspector, read_only: bool) -> El {
-    let d = &i.detail;
-    let browse = i.mode == Mode::Browse && !i.dirty();
-    let editable = browse && !read_only;
-    let mut line = row()
+fn key_line(key: &str, kind: &str) -> El {
+    row()
         .w_full()
         .h(32.)
         .items_center()
         .gap(4.)
-        .child(type_icon(&d.kind))
+        .child(type_icon(kind))
         .child(
-            mono(&d.key, 15., FG)
+            mono(key, 15., FG)
                 .ml(4.)
                 .min_w(0.)
                 .grow(1.)
                 .selectable(true)
                 .truncate_middle(),
         )
-        .child(copy(i, "Copy key"));
+}
+
+fn heading() -> El {
+    col().w_full().px(18.).pt(11.).pb(10.).gap(2.)
+}
+
+pub fn opening(key: &str, kind: &str, slow: bool) -> El {
+    let mut meta = row().w_full().items_center().h(26.).gap(10.);
+    if !kind.is_empty() {
+        meta = meta.child(bold(kind, 12., tint(kind)));
+    }
+    if slow {
+        meta = meta.child(label("Loading value…", 12., MUTED));
+    }
+    col()
+        .key("opening-key")
+        .grow(1.)
+        .min_w(0.)
+        .h_full()
+        .fill(BG)
+        .child(heading().child(key_line(key, kind)).child(meta))
+}
+
+fn header(i: &Inspector, read_only: bool) -> El {
+    let d = &i.detail;
+    let browse = i.mode == Mode::Browse && !i.dirty();
+    let editable = browse && !read_only;
+    let mut line = key_line(&d.key, &d.kind).child(copy(i, "Copy key"));
     if editable {
         line = line
             .child(action("Rename", MUTED, open(Mode::Rename)))
@@ -576,14 +600,7 @@ fn header(i: &Inspector, read_only: bool) -> El {
                 page(s, Navigation::Reload)
             }));
     }
-    col()
-        .w_full()
-        .px(18.)
-        .pt(11.)
-        .pb(10.)
-        .gap(2.)
-        .child(line)
-        .child(meta)
+    heading().child(line).child(meta)
 }
 
 fn confirm(i: &Inspector) -> El {

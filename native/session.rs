@@ -477,6 +477,24 @@ impl State {
         self.send(Request::Stats);
         self.scan(false);
     }
+    // Keep the last successful inspector intact until the new key arrives.
+    // Paging, refresh and post-write reloads should retain the existing value.
+    pub fn opening_key(&self) -> Option<&String> {
+        if !self.busy || self.ignore_detail || self.committed {
+            return None;
+        }
+        let current = self.loading_key.as_ref()?;
+        let key = match &self.navigation {
+            Some(Navigation::Key(next)) => next,
+            _ => current,
+        };
+        (self.inspector.key() != Some(key.as_str())).then_some(key)
+    }
+
+    pub fn detail_visible(&self) -> bool {
+        self.show_detail || self.opening_key().is_some()
+    }
+
     pub fn inspect(&mut self, key: String) {
         if self.selecting || self.batch.is_some() {
             return;
@@ -750,6 +768,76 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opening_previews_only_the_requested_key_until_its_reply() {
+        let (jobs, requests) = mpsc::channel();
+        let (replies, rx) = mpsc::channel();
+        let state = State {
+            current: Session {
+                worker: Some(Worker {
+                    wake: Arc::new(|| {}),
+                    jobs,
+                    replies: rx,
+                    tunnel: Default::default(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut rt =
+            rune::Runtime::new(state, browser::view, (920., 650.), rune::Env::new(true, 1.));
+        let reply = |key: &str| {
+            replies
+                .send(Ok(Event::Reply(Response::Detail(Detail {
+                    key: key.into(),
+                    kind: "string".into(),
+                    rows: vec![(String::new(), "value".into())],
+                    ttl: -1,
+                    ..Default::default()
+                }))))
+                .unwrap();
+        };
+        let poll = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, tx| {
+                s.poll(0., tx);
+            });
+            rt.frame(0.016);
+        };
+        rt.update(|s, _| s.inspect("first".into()));
+        rt.frame(0.);
+        assert!(rt.find("opening-key").is_some());
+        assert!(rt.find("delete-key").is_none());
+        assert!(rt.state.recent.is_empty());
+        reply("first");
+        poll(&mut rt);
+        assert!(rt.find("opening-key").is_none());
+        assert!(rt.find("delete-key").is_some());
+
+        rt.update(|s, _| s.inspect("large".into()));
+        rt.frame(0.016);
+        assert!(rt.find("opening-key").is_some());
+        assert!(rt.find("delete-key").is_none());
+        rt.update(|s, _| s.inspect("latest".into()));
+        assert_eq!(rt.state.opening_key().map(String::as_str), Some("latest"));
+        reply("large");
+        poll(&mut rt);
+        assert_eq!(rt.state.opening_key().map(String::as_str), Some("latest"));
+        assert_eq!(rt.state.recent, ["first"]);
+        replies.send(Err("read failed".into())).unwrap();
+        poll(&mut rt);
+        assert!(rt.find("opening-key").is_none());
+        assert_eq!(rt.state.inspector.key(), Some("first"));
+        assert_eq!(rt.state.error.as_deref(), Some("read failed"));
+
+        rt.update(|s, _| s.inspect("first".into()));
+        rt.frame(0.016);
+        assert!(
+            rt.find("opening-key").is_none(),
+            "reload keeps the current value"
+        );
+        assert_eq!(requests.try_iter().count(), 4);
+    }
+
     #[test]
     fn raw_export_preserves_original_bytes() {
         let dir = tempfile::tempdir().unwrap();

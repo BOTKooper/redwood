@@ -269,7 +269,9 @@ fn key_row(s: &State, i: usize) -> El {
         }
         Item::Entry(key, depth) => {
             let kind = &b.keys[key].kind;
-            let selected = if s.show_detail {
+            let selected = if let Some(opening) = s.opening_key() {
+                opening == key
+            } else if s.show_detail {
                 s.inspector.key() == Some(key.as_str())
             } else {
                 b.is_selected(key)
@@ -788,7 +790,7 @@ fn tabs(s: &State) -> El {
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE)
         .child(
-            tab("All keys", !s.show_detail)
+            tab("All keys", !s.detail_visible())
                 .key("all-keys")
                 .child(glyph(&LIST, MUTED))
                 .child(label("All keys", 12., FG))
@@ -798,9 +800,13 @@ fn tabs(s: &State) -> El {
                     }
                 }),
         );
-    for name in s.recent.iter().take(4) {
+    // Preview the tab in its final position without evicting history on failure.
+    let opening = s.opening_key();
+    let extra = opening.filter(|key| !s.recent.contains(key));
+    let skip = usize::from(extra.is_some() && s.recent.len() == 4);
+    for name in s.recent.iter().skip(skip).chain(extra) {
         let key = name.clone();
-        let active = s.inspector.key() == Some(name);
+        let active = opening.map_or_else(|| s.inspector.key() == Some(name), |key| key == name);
         let close = key.clone();
         line = line.child(
             tab(name, active)
@@ -844,7 +850,10 @@ fn tabs(s: &State) -> El {
     line
 }
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let detail = if s.show_detail {
+    let detail = if let Some(key) = s.opening_key() {
+        let kind = s.browser.keys.get(key).map_or("", |k| k.kind.as_str());
+        inspector::opening(key, kind, s.slow)
+    } else if s.show_detail {
         inspector::view(s, cx)
     } else {
         grid(s)
@@ -859,7 +868,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             detail
         });
     let mut pane = col().w_full().h_full();
-    if !s.recent.is_empty() {
+    if !s.recent.is_empty() || s.opening_key().is_some() {
         pane = pane.child(if s.batch.is_some() {
             tabs(s).inert()
         } else {

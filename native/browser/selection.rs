@@ -348,7 +348,7 @@ pub fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
             .pick(key, Source::Tree, Default::default());
         s.close_inspector();
     }
-    if s.show_detail {
+    if s.detail_visible() {
         return false;
     }
     let sel = &s.browser.selection;

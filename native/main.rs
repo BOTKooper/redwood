@@ -671,6 +671,7 @@ fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     }
     if s.page == Page::Browser
         && s.show_detail
+        && s.opening_key().is_none()
         && inspector::document_shortcut(&mut s.inspector, e, tx)
     {
         return true;
