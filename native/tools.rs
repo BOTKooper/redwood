@@ -2,7 +2,10 @@
 use super::*;
 use rune::{Key as InputKey, Shape, Tx, canvas};
 use std::collections::VecDeque;
+use std::time::Duration;
 use std::time::Instant;
+
+const RUNNING_DELAY: Duration = Duration::from_millis(150);
 
 const MAX_HISTORY: usize = 60;
 const MAX_SAMPLES: usize = 60;
@@ -12,6 +15,7 @@ pub struct Tools {
     command: TextEdit,
     filter: TextEdit,
     log: VecDeque<Entry>,
+    pending_entry: Option<Entry>,
     history: VecDeque<String>,
     position: Option<usize>,
     draft: String,
@@ -45,6 +49,7 @@ impl Tools {
     }
 
     fn finish(&mut self, text: String, error: bool) {
+        self.publish_pending();
         if let Some(entry) = self.log.back_mut().filter(|e| e.reply.is_none()) {
             entry.elapsed_ms = entry.started.elapsed().as_millis();
             entry.error = error;
@@ -149,7 +154,7 @@ impl Tools {
         self.draft.clear();
         self.command.clear();
         self.cancel_confirmation();
-        self.log.push_back(Entry {
+        self.pending_entry = Some(Entry {
             hidden: secret,
             command: if secret {
                 "(command hidden)".into()
@@ -161,9 +166,31 @@ impl Tools {
             error: false,
             elapsed_ms: 0,
         });
+    }
+
+    // Keep the entire row out of the transcript until it has a reply or
+    // crosses the threshold. This also avoids evicting a history row early.
+    fn publish_pending(&mut self) -> bool {
+        let Some(entry) = self.pending_entry.take() else {
+            return false;
+        };
+        self.log.push_back(entry);
         if self.log.len() > MAX_HISTORY {
             self.log.pop_front();
         }
+        true
+    }
+
+    pub fn poll_command(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let Some(entry) = &self.pending_entry else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(entry.started);
+        if elapsed < RUNNING_DELAY {
+            tx.wake_after(RUNNING_DELAY - elapsed);
+            return false;
+        }
+        self.publish_pending()
     }
 }
 
@@ -196,6 +223,9 @@ fn execute(s: &mut State, tx: &mut Tx, line: String) {
     s.tools.record(&line);
     tx.scroll_to_bottom_instant("transcript");
     s.send(Request::Console(line));
+    if s.busy {
+        tx.wake_after(RUNNING_DELAY);
+    }
 }
 
 // Keep layout fast for large replies. Copy always takes the full backend result.
@@ -1057,10 +1087,48 @@ mod tests {
         assert_eq!(nearest_sample(20., 100., 0), None);
     }
     #[test]
+    fn fast_commands_publish_only_the_finished_row() {
+        let mut t = Tools::default();
+        let mut tx = Tx::default();
+        t.record("PING");
+        let start = t.pending_entry.as_ref().unwrap().started;
+        assert!(!t.poll_command(start + Duration::from_millis(149), &mut tx));
+        assert!(t.log.is_empty());
+        t.output("PONG".into());
+        assert_eq!(t.log[0].reply.as_deref(), Some("PONG"));
+        assert!(!t.poll_command(start + RUNNING_DELAY, &mut tx));
+        assert_eq!(t.log.len(), 1);
+    }
+
+    #[test]
+    fn slow_commands_reveal_once_then_update_in_place() {
+        let mut t = Tools::default();
+        let mut tx = Tx::default();
+        t.record("DBSIZE");
+        let start = t.pending_entry.as_ref().unwrap().started;
+        assert!(t.poll_command(start + Duration::from_millis(150), &mut tx));
+        assert!(t.log[0].reply.is_none());
+        assert!(!t.poll_command(start + Duration::from_secs(1), &mut tx));
+        t.output("18".into());
+        assert_eq!(t.log.len(), 1);
+        assert_eq!(t.log[0].reply.as_deref(), Some("18"));
+    }
+
+    #[test]
+    fn unavailable_worker_reports_an_error_without_a_running_row() {
+        let mut s = State::default();
+        execute(&mut s, &mut Tx::default(), "PING".into());
+        assert!(s.tools.pending_entry.is_none());
+        assert!(s.tools.log[0].error);
+        assert!(s.tools.log[0].reply.is_some());
+    }
+
+    #[test]
     fn history_preserves_draft_and_skips_sensitive_commands() {
         let mut t = Tools::default();
         for cmd in ["PING", "PING", "AUTH password", "DBSIZE"] {
             t.record(cmd);
+            t.output("ok".into());
         }
         t.command.replace_text("GET user:");
         for (up, expected) in [

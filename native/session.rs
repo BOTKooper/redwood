@@ -267,7 +267,10 @@ impl State {
             self.busy = true;
             self.started.get_or_insert_with(std::time::Instant::now);
         } else {
-            self.error = Some("The Redis worker is unavailable. Reopen Redwood.".into())
+            let message = "The Redis worker is unavailable. Reopen Redwood.".to_string();
+            self.loading_key = None;
+            self.tools.failed(message.clone());
+            self.error = Some(message)
         }
     }
     pub fn connect(&mut self, name: String, url: String) {
@@ -631,7 +634,10 @@ impl State {
                     self.replacing_detail = false;
                     self.busy = false;
                     self.pending = 0;
-                    self.error = Some("Redis worker stopped. Reopen Redwood.".into());
+                    let message = "Redis worker stopped. Reopen Redwood.".to_string();
+                    self.loading_key = None;
+                    self.tools.failed(message.clone());
+                    self.error = Some(message);
                     return true;
                 }
             };
@@ -688,6 +694,8 @@ impl State {
                 }
             }
         }
+        // Drain ready replies before deciding whether to show a running command.
+        changed |= self.tools.poll_command(std::time::Instant::now(), tx);
         if !self.busy
             && let Some(target) = self.queued_server.take()
         {
