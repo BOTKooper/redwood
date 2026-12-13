@@ -621,7 +621,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         header = header.child(spacer()).child(
             button("Done", |_| {})
                 .key("close-settings")
-                .on_press_tx(State::close_settings),
+                .on_press(State::close_settings),
         );
     }
     let mut form = col()

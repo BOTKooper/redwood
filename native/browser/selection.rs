@@ -313,7 +313,9 @@ pub(super) fn header(s: &State) -> Option<El> {
             }
         }))
     }
-    bar = bar.child(button("Copy names", |_| {}).on_press_tx(|s: &mut State, tx| copy(s, tx)));
+    bar = bar.child(
+        button("Copy names", |_| {}).on_press(|s: &mut State, tx: &mut rune::Tx| copy(s, tx)),
+    );
     if !s.read_only {
         bar = bar
             .child(button("Set TTL…", |s| review(s, Action::Expire(0))).key("batch-expire"))

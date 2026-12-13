@@ -254,7 +254,7 @@ fn key_row(s: &State, i: usize) -> El {
                             .radius(4.)
                             .label(format!("New key in {prefix}"))
                             .help(format!("New key in {prefix}"))
-                            .on_press_tx(move |s: &mut State, tx| {
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                                 s.new_in(&create);
                                 if s.error.is_none() {
                                     tx.focus("new-key-name", false)
@@ -265,7 +265,7 @@ fn key_row(s: &State, i: usize) -> El {
                 })
                 .label(prefix)
                 .help(prefix)
-                .on_press_tx(move |s: &mut State, tx| selection::folder(s, &p, tx))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::folder(s, &p, tx))
         }
         Item::Entry(key, depth) => {
             let kind = &b.keys[key].kind;
@@ -299,7 +299,7 @@ fn key_row(s: &State, i: usize) -> El {
                 )
                 .label(key)
                 .help(format!("{key}  ·  {kind}"))
-                .on_press_tx(move |s: &mut State, tx| selection::tree_click(s, &k, tx))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::tree_click(s, &k, tx))
         }
     }
 }
@@ -419,7 +419,7 @@ pub fn list(s: &State) -> El {
         ))
         .child(spacer());
     if b.scan_pattern() != b.pattern && !b.search.text.is_empty() {
-        footer = footer.child(button("Scan", |_| {}).on_press_tx(search))
+        footer = footer.child(button("Scan", |_| {}).on_press(search))
     } else if b.cursor != 0 {
         footer = footer.child(button("Scan more", |s| {
             if !s.busy {
@@ -443,13 +443,15 @@ pub fn list(s: &State) -> El {
         .on_input_key(step),
     );
     if !b.search.text.is_empty() || !b.pattern.is_empty() || !b.filter.is_empty() {
-        filter = filter.child(button("Clear", |_| {}).on_press_tx(|s: &mut State, tx| {
-            if !s.busy {
-                s.browser.search.clear();
-                s.browser.filter_loaded();
-                search(s, tx)
-            }
-        }));
+        filter = filter.child(button("Clear", |_| {}).on_press(
+            |s: &mut State, tx: &mut rune::Tx| {
+                if !s.busy {
+                    s.browser.search.clear();
+                    s.browser.filter_loaded();
+                    search(s, tx)
+                }
+            },
+        ));
     }
     let mut tools = row()
         .w_full()
@@ -607,8 +609,8 @@ fn grid_row(s: &State, i: usize) -> El {
         .hover(ACCENT.alpha(0.09))
         .label(key)
         .help("Double-click to open · Shift selects a range · ⌘ toggles a key")
-        .on_press_tx(move |s: &mut State, tx| selection::table_click(s, &k, tx))
-        .on_double_press_tx(move |s: &mut State, tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::table_click(s, &k, tx))
+        .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !tx.mods().shift && !tx.mods().cmd && s.batch.is_none() {
                 s.inspect(open.clone())
             }

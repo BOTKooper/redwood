@@ -345,7 +345,7 @@ fn action(title: &str, f: impl Fn(&mut State, &mut Tx) + 'static) -> El {
             .role("button")
             .label(title)
             .radius(4.)
-            .on_press_tx(f),
+            .on_press(f),
     )
     .child(label(title, 12., MUTED))
 }
@@ -505,7 +505,7 @@ fn starters() -> El {
                     .px(8.)
                     .label(cmd)
                     .radius(4.)
-                    .on_press_tx(move |s: &mut State, tx| {
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         s.tools.set_command(cmd);
                         tx.focus("command", false);
                     }),
@@ -611,7 +611,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .child(
                     danger("Confirm", |_| {})
                         .key("confirm-command")
-                        .on_press_tx(confirm),
+                        .on_press(confirm),
                 ),
         );
     }
@@ -626,7 +626,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .child(col().grow(1.).min_w(0.).child(prompt))
                 .child(
                     primary("Run", |_| {})
-                        .on_press_tx(run)
+                        .on_press(run)
                         .disabled(inactive)
                         .opacity(if inactive { 0.5 } else { 1. }),
                 ),

@@ -495,7 +495,7 @@ fn copy(i: &Inspector, title: &'static str) -> El {
         MUTED,
         |_| {},
     )
-    .on_press_tx(move |s: &mut State, tx| {
+    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
         let i = &mut s.current.inspector;
         tx.copy(match title {
             "Copy key" => &i.detail.key,
@@ -821,7 +821,7 @@ fn code(i: &Inspector, source: &str, readonly: bool, json: bool, cx: &Cx<State>)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .on_background_press_tx(move |_: &mut State, tx| {
+        .on_background_press(move |_: &mut State, tx: &mut rune::Tx| {
             if !readonly {
                 tx.focus("value-editor", false)
             }
@@ -841,7 +841,7 @@ fn code(i: &Inspector, source: &str, readonly: bool, json: bool, cx: &Cx<State>)
 fn export_button() -> El {
     action("Export…", MUTED, |_| {})
         .key("export-value")
-        .on_press_tx(|s: &mut State, tx| s.export_value(tx))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| s.export_value(tx))
 }
 
 fn toggle_json(s: &mut State, tx: &mut rune::Tx) {
@@ -1126,13 +1126,13 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
         .child(
             button("↑", |_| {})
                 .label("Previous match")
-                .on_press_tx(|s: &mut State, tx| seek(s, tx, Seek::Previous)),
+                .on_press(|s: &mut State, tx: &mut rune::Tx| seek(s, tx, Seek::Previous)),
         )
         .child(
             button("↓", |_| {})
                 .key("next-match")
                 .label("Next match")
-                .on_press_tx(|s: &mut State, tx| seek(s, tx, Seek::Next)),
+                .on_press(|s: &mut State, tx: &mut rune::Tx| seek(s, tx, Seek::Next)),
         );
     if c.editing {
         tools = tools.child(copy(i, "Copy draft"));
@@ -1158,7 +1158,7 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
         tools = tools.child(
             button("Edit", |_| {})
                 .key("edit-value")
-                .on_press_tx(edit_document)
+                .on_press(edit_document)
                 .disabled(c.formatting.is_some()),
         );
     }
@@ -1176,7 +1176,7 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
                 |_| {},
             )
             .key("format-view")
-            .on_press_tx(toggle_json),
+            .on_press(toggle_json),
         );
     }
     tools = tools.child(copy(i, "Copy full value"));
@@ -1217,7 +1217,7 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
         .child(
             button("Go", |_| {})
                 .key("go-byte")
-                .on_press_tx(|s: &mut State, tx| seek(s, tx, Seek::Byte)),
+                .on_press(|s: &mut State, tx: &mut rune::Tx| seek(s, tx, Seek::Byte)),
         );
     let doc = c.displayed(source);
     let count = (doc.len() - prefix(doc)).div_ceil(BLOCK);

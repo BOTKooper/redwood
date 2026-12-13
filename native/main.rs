@@ -353,7 +353,7 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
                 format!("profile-{index}")
             })
             .label(&p.name)
-            .on_press_tx(move |s: &mut State, tx| {
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.blur();
                 s.open_server(target.clone())
             })
@@ -557,7 +557,7 @@ fn toolbar(s: &State) -> El {
                     .fill(if active { SURFACE } else { Color::TRANSPARENT })
                     .label(title)
                     .help(format!("{title}  {key}"))
-                    .on_press_tx(move |s: &mut State, tx| s.navigate(page, tx)),
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| s.navigate(page, tx)),
             )
             .child(glyph(icon, if active { ACCENT } else { MUTED }))
             .child(bold(title, 12.5, c)),
