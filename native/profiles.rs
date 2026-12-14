@@ -2,7 +2,10 @@ use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use redis::IntoConnectionInfo;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use url::Url;
 
 const LOCAL: &str = "redis://127.0.0.1:6379/0";
@@ -51,7 +54,14 @@ fn profile_path(home: Option<PathBuf>, config: Option<PathBuf>) -> Option<PathBu
 
 fn read_profiles() -> Result<Vec<Profile>> {
     let path = location()?;
-    match fs::read(&path) {
+    let legacy = profile_path(std::env::var_os("HOME").map(PathBuf::from), None);
+    read_profiles_at(&path, legacy.as_deref())
+}
+
+// Load the old list until the first save to XDG. An existing XDG file,
+// including an empty list or a file with errors, always takes precedence.
+fn read_profiles_at(path: &Path, legacy: Option<&Path>) -> Result<Vec<Profile>> {
+    match fs::read(path) {
         Ok(data) => {
             let profiles: Vec<Profile> = serde_json::from_slice(&data)
                 .with_context(|| format!("Cannot read {}", path.display()))?;
@@ -70,7 +80,10 @@ fn read_profiles() -> Result<Vec<Profile>> {
             }
             Ok(profiles)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match legacy {
+            Some(old) if old != path => read_profiles_at(old, None),
+            _ => Ok(Vec::new()),
+        },
         Err(e) => Err(e.into()),
     }
 }
@@ -729,6 +742,25 @@ mod tests {
             }
         }
         assert_eq!(profile_path(None, None), None);
+    }
+
+    #[test]
+    fn only_a_missing_destination_falls_back_to_legacy_connections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let old = dir.path().join("old.json");
+        let new = dir.path().join("new.json");
+        let read = || read_profiles_at(&new, Some(&old));
+        assert!(read()?.is_empty());
+        let original = r#"[{"name":"Local","url":"redis://localhost/0"}]"#;
+        fs::write(&old, original)?;
+        assert_eq!(read()?[0].name, "Local");
+        assert!(!new.exists());
+        fs::write(&new, "[]")?;
+        assert!(read()?.is_empty());
+        fs::write(&new, "invalid")?;
+        assert!(read().is_err());
+        assert_eq!(fs::read_to_string(&old)?, original);
+        Ok(())
     }
 
     #[test]
