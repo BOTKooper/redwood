@@ -3,7 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-target=${CARGO_TARGET_DIR:-target}
+target=$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)
 version=$(awk -F '"' '/^version *=/ {print $2; exit}' Cargo.toml)
 name="Redwood-$version-linux-$(uname -m).tar.gz"
 stage=$(mktemp -d "$target/.linux.XXXXXXXX")

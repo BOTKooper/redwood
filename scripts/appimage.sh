@@ -4,7 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 [[ $(uname -m) == x86_64 ]] || { echo "AppImage requires x86_64" >&2; exit 1; }
-target=${CARGO_TARGET_DIR:-target}
+target=$(cd "${CARGO_TARGET_DIR:-target}" && pwd -P)
 version=$(awk -F '"' '/^version *=/ {print $2; exit}' Cargo.toml)
 name="Redwood-$version-linux-x86_64"
 stage=$(mktemp -d "$target/.appimage.XXXXXXXX")

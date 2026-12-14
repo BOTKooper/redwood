@@ -69,6 +69,14 @@ jobs:
             timeout 30 xdotool search --sync --onlyvisible --name Redwood
             kill -0 "$pid"
           '
+      - name: Check packaging cleanup
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for stage in target/.linux.* target/.appimage.* target/.dmg.*; do
+            echo "::error::Packaging left $stage behind"
+            exit 1
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: Redwood-${{ matrix.arch }}
