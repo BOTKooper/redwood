@@ -216,6 +216,10 @@ impl Browser {
 fn key_row(s: &State, i: usize) -> El {
     let b = &s.browser;
     let base = row()
+        .role("treeitem")
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2., -2., ACCENT)
         .h(26.)
         .w_full()
         .items_center()
@@ -263,7 +267,23 @@ fn key_row(s: &State, i: usize) -> El {
                     )
                     .child(rune::icon(&ADD, 13.).color(MUTED))
                 })
-                .label(prefix)
+                .label(format!("{prefix}, {count} keys"))
+                .level(*depth as u32 + 1)
+                .expanded(open)
+                .on_key(|s: &mut State, e, tx| {
+                    let Some(prefix) = tx.focused().and_then(|k| k.strip_prefix("g:")) else {
+                        return false;
+                    };
+                    let expand = match e.key {
+                        rune::Key::Left => false,
+                        rune::Key::Right => true,
+                        _ => return false,
+                    };
+                    if s.browser.folded.contains(prefix) == expand {
+                        s.browser.fold(prefix);
+                    }
+                    true
+                })
                 .help(prefix)
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::folder(s, &p, tx))
         }
@@ -299,7 +319,11 @@ fn key_row(s: &State, i: usize) -> El {
                     .min_w(0.)
                     .grow(1.),
                 )
-                .label(key)
+                .label(format!("{key}, {kind}"))
+                .level(*depth as u32 + 1)
+                .a11y_selected(selected)
+                .focus_selected(selected)
+                .on_key(selection::row_key)
                 .help(format!("{key}  ·  {kind}"))
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::tree_click(s, &k, tx))
         }
@@ -390,6 +414,11 @@ pub fn list(s: &State) -> El {
         keys = keys.child(
             col()
                 .key("key-rows")
+                .role("tree")
+                .label("Redis keys")
+                .multiselectable(true)
+                .focus_group()
+                .no_focus_follows()
                 .w_full()
                 .growth(rune::GrowthSpec::default())
                 .virtual_rows(
@@ -401,6 +430,9 @@ pub fn list(s: &State) -> El {
                     },
                     key_row,
                 )
+                .virtual_row_labels(|s: &State, i| match &s.browser.rows[i] {
+                    Item::Group(name, ..) | Item::Entry(name, ..) => name.as_str().into(),
+                })
                 .virtual_rows_version((s.server_id, s.db, b.version)),
         );
     }
@@ -435,7 +467,7 @@ pub fn list(s: &State) -> El {
         })
         .w(0.)
         .grow(1.)
-        .help("Search ignores case. Return scans Redis. Glob patterns such as user:* are case-sensitive.")
+        .label("Filter keys").landmark_entry().help("Search ignores case. Return scans Redis. Glob patterns such as user:* are case-sensitive.")
         .on_input_change(|s: &mut State, tx| {
             s.browser.filter_loaded();
             tx.scroll_to_y(format!("keys-{}-{}", s.server_id,s.db), 0.);
@@ -476,6 +508,9 @@ pub fn list(s: &State) -> El {
         ))
     }
     col()
+        .key("keys-region")
+        .role("region")
+        .label("Keys")
         .grow(1.)
         .min_h(0.)
         .w_full()
@@ -491,11 +526,15 @@ pub fn list(s: &State) -> El {
                     },
                     |s| s.browser.toggle(),
                 ))
-                .child(icon_btn(&RELOAD, "Refresh keys  ⌘R", State::refresh))
+                .child(icon_btn(
+                    &RELOAD,
+                    &shortcut_hint("Refresh keys", 'R'),
+                    State::refresh,
+                ))
                 .child(if s.read_only {
                     el()
                 } else {
-                    icon_btn(&ADD, "New key  ⌘K", State::new_key).key("new-key")
+                    icon_btn(&ADD, &shortcut_hint("New key", 'K'), State::new_key).key("new-key")
                 }),
         )
         .child(filter)
@@ -609,8 +648,24 @@ fn grid_row(s: &State, i: usize) -> El {
             PANEL.alpha(0.58)
         })
         .hover(ACCENT.alpha(0.09))
-        .label(key)
-        .help("Double-click to open · Shift selects a range · ⌘ toggles a key")
+        .role("option")
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2., -2., ACCENT)
+        .focus_selected(b.is_selected(key))
+        .a11y_selected(b.is_selected(key))
+        .label(format!("{key}, {}", meta.kind))
+        .description(format!(
+            "Memory {}, expiry {}. Space selects, Enter opens.",
+            meta.memory.map_or("unknown".into(), bytes),
+            expiry(meta.ttl)
+        ))
+        .on_key(selection::row_key)
+        .help(if cfg!(target_os = "macos") {
+            "Double-click to open · Shift selects a range · ⌘ toggles a key"
+        } else {
+            "Double-click to open · Shift selects a range · Ctrl toggles a key"
+        })
         .on_press(move |s: &mut State, tx: &mut rune::Tx| selection::table_click(s, &k, tx))
         .on_double_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !tx.mods().shift && !tx.mods().cmd && s.batch.is_none() {
@@ -625,9 +680,27 @@ fn grid_row(s: &State, i: usize) -> El {
                 .grow(1.)
                 .min_w(0.),
         )
-        .child(label(&meta.kind, 12., tint(&meta.kind)).w(86.))
+        .child(
+            label(
+                &meta.kind,
+                12.,
+                if b.is_selected(key) {
+                    FG
+                } else {
+                    tint(&meta.kind)
+                },
+            )
+            .w(86.),
+        )
         .child(mono(meta.memory.map_or("—".into(), bytes), 12., FG).w(106.))
-        .child(label(expiry(meta.ttl), 12., MUTED).w(94.))
+        .child(
+            label(
+                expiry(meta.ttl),
+                12.,
+                if b.is_selected(key) { FG } else { MUTED },
+            )
+            .w(94.),
+        )
 }
 fn grid(s: &State) -> El {
     let b = &s.browser;
@@ -651,6 +724,12 @@ fn grid(s: &State) -> El {
             .items_center()
             .gap(6.)
             .label(format!("Sort by {title}"))
+            .key(format!("sort-{title}"))
+            .role("columnheader")
+            .sorted(selected.then_some(!b.descending))
+            .focusable(true)
+            .keyboard_focus_only()
+            .focus_ring(2., -2., ACCENT)
             .on_press(move |s: &mut State| {
                 let b = &mut s.browser;
                 b.descending = if b.sort_by == column {
@@ -723,6 +802,11 @@ fn grid(s: &State) -> El {
         rows = rows.child(
             col()
                 .key("table-rows")
+                .role("listbox")
+                .label("All keys")
+                .multiselectable(true)
+                .focus_group()
+                .no_focus_follows()
                 .w_full()
                 .growth(rune::GrowthSpec::default())
                 .virtual_rows(
@@ -731,6 +815,7 @@ fn grid(s: &State) -> El {
                     |s: &State, i| format!("table:{}", s.browser.order[i]).into(),
                     grid_row,
                 )
+                .virtual_row_labels(|s: &State, i| s.browser.order[i].as_str().into())
                 .virtual_rows_version((s.server_id, s.db, b.version)),
         )
     }
@@ -745,7 +830,11 @@ fn grid(s: &State) -> El {
                 .items_center()
                 .px(18.)
                 .gap(10.)
-                .child(bold(format!("db{}", s.db), 15., FG))
+                .child(
+                    bold(format!("db{}", s.db), 15., FG)
+                        .role("heading")
+                        .level(1),
+                )
                 .child(label(
                     if b.cursor == 0 {
                         format!("{} keys", b.order.len())
@@ -756,11 +845,15 @@ fn grid(s: &State) -> El {
                     MUTED,
                 ))
                 .child(spacer())
-                .child(
-                    label("At last scan", 11.5, MUTED)
-                        .help("Memory usage and time to live when last read. Refresh with ⌘R."),
-                )
-                .child(icon_btn(&RELOAD, "Refresh database  ⌘R", State::refresh))
+                .child(label("At last scan", 11.5, MUTED).help(shortcut_hint(
+                    "Memory usage and time to live when last read. Refresh",
+                    'R',
+                )))
+                .child(icon_btn(
+                    &RELOAD,
+                    &shortcut_hint("Refresh database", 'R'),
+                    State::refresh,
+                ))
                 .child(if s.read_only {
                     el()
                 } else {
@@ -779,11 +872,15 @@ fn tabs(s: &State) -> El {
                 .items_center()
                 .px(13.)
                 .label(title)
+                .role("tab")
+                .a11y_selected(active)
                 .fill(if active { BG } else { Color::TRANSPARENT })
                 .border_sides([if active { 2. } else { 0. }, 0., 0., 0.], ACCENT),
         )
     };
     let mut line = row()
+        .role("tablist")
+        .label("Open keys")
         .w_full()
         .h(34.)
         .items_center()
@@ -1144,8 +1241,21 @@ mod tests {
         click(&mut rt, "profile-password");
         rt.paste(secret.as_ref().unwrap());
         settle(&mut rt);
-        click(&mut rt, "profile-connect");
+        let (x, y) = rt.find("profile-connect").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        wait_for_idle(&mut rt);
         assert_eq!(rt.state.url, profile.url);
+        if credentials::stored(&profile)? == Some(credentials::Store::File) {
+            assert!(
+                rt.state
+                    .error
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("plaintext"))
+            );
+        } else {
+            assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+        }
         assert!(credentials::get(&profile)? == secret);
         drop(rt);
         let mut rt = runtime();
@@ -1343,10 +1453,14 @@ mod tests {
         assert!(rt.find("table:s1-021").is_some());
     }
     fn settle(rt: &mut Runtime<State>) {
+        wait_for_idle(rt);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+    }
+
+    fn wait_for_idle(rt: &mut Runtime<State>) {
         for _ in 0..1500 {
             rt.frame(0.016);
             if !rt.state.busy {
-                assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10))

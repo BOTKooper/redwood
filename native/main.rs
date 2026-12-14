@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[cfg(all(test, debug_assertions))]
+mod accessibility;
 mod backend;
 mod browser;
 mod bulk;
@@ -227,6 +229,10 @@ fn databases(s: &State) -> El {
     }
     let mut rows = col()
         .key("dbs")
+        .role("listbox")
+        .label("Databases")
+        .focus_group()
+        .no_focus_follows()
         .w_full()
         .px(7.)
         .h(27. * indexes.len().min(6) as f32)
@@ -238,6 +244,10 @@ fn databases(s: &State) -> El {
         rows = rows.child(
             nav(&DB, &format!("db{db}"), selected)
                 .key(format!("db-{db}"))
+                .role("option")
+                .label(format!("db{db}, {count} keys"))
+                .focus_selected(selected)
+                .a11y_selected(selected)
                 .child(mono(
                     count.to_string(),
                     12.,
@@ -258,7 +268,7 @@ fn databases(s: &State) -> El {
                 .child(bold("Databases", 12., MUTED))
                 .child(spacer())
                 .child(
-                    label(
+                    interactive(label(
                         if s.all_dbs && !s.cluster {
                             "Hide empty"
                         } else {
@@ -266,7 +276,9 @@ fn databases(s: &State) -> El {
                         },
                         11.5,
                         ACCENT,
-                    )
+                    ))
+                    .role("button")
+                    .expanded(s.all_dbs)
                     .on_press(|s: &mut State| s.all_dbs = !s.all_dbs),
                 ),
         )
@@ -353,6 +365,22 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
                 format!("profile-{index}")
             })
             .label(&p.name)
+            .description(format!(
+                "{}{}{}",
+                if active {
+                    "Active connection"
+                } else if live.is_some() {
+                    "Connected"
+                } else {
+                    "Disconnected"
+                },
+                if p.read_only { ", read only" } else { "" },
+                if live.is_some_and(|session| session.inspector.dirty()) {
+                    ", unsaved changes"
+                } else {
+                    ""
+                }
+            ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.blur();
                 s.open_server(target.clone())
@@ -373,19 +401,23 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
     .hover(Color::WHITE.alpha(if active { 0.04 } else { 0.055 }))
     .child(name)
     .child(
-        icon_button_without_hint(&PENCIL, "Connection settings", move |s| {
-            if s.busy {
-                return;
-            }
-            if active {
-                s.edit_active()
-            } else if s.profiles.saved.get(index) == Some(&edit) {
-                s.profile(Some(index))
-            } else {
-                s.profile(None);
-                s.profiles.load(&edit, None)
-            }
-        })
+        icon_button_without_hint(
+            &PENCIL,
+            &format!("Connection settings for {}", p.name),
+            move |s| {
+                if s.busy {
+                    return;
+                }
+                if active {
+                    s.edit_active()
+                } else if s.profiles.saved.get(index) == Some(&edit) {
+                    s.profile(Some(index))
+                } else {
+                    s.profile(None);
+                    s.profiles.load(&edit, None)
+                }
+            },
+        )
         .key(if active {
             "edit-active".to_string()
         } else {
@@ -450,8 +482,12 @@ fn connections(s: &State) -> El {
         if count > 0 {
             header = header.child(label(format!("{count} open"), 11.5, MUTED))
         }
-        header = header
-            .child(icon_btn(&ADD, "New connection  ⌘N", |s| s.profile(None)).key("new-connection"))
+        header = header.child(
+            icon_btn(&ADD, &shortcut_hint("New connection", 'N'), |s| {
+                s.profile(None)
+            })
+            .key("new-connection"),
+        )
     }
     rail = rail.child(header);
     if !connected || !s.servers_hidden {
@@ -498,6 +534,8 @@ fn connections(s: &State) -> El {
 fn sidebar(s: &State) -> El {
     let rail = col()
         .key("navigator")
+        .role("navigation")
+        .label("Connections and databases")
         .w(s.width())
         .h_full()
         .fill(PANEL)
@@ -505,6 +543,18 @@ fn sidebar(s: &State) -> El {
         .child(connections(s));
     rail.child(
         el().w(5.)
+            .key("sidebar-width")
+            .focusable(true)
+            .keyboard_focus_only()
+            .role("slider")
+            .label("Sidebar width")
+            .range_value(s.width().into(), 240., 390.)
+            .range_step(10.)
+            .focus_ring(2., -2., ACCENT)
+            .on_step(|s: &mut State, delta, _| {
+                s.sidebar_width = (s.width() + 10. * delta as f32).clamp(240., 390.)
+            })
+            .on_step_limit(|s: &mut State, end, _| s.sidebar_width = if end { 390. } else { 240. })
             .pin(None, Some(0.), Some(0.), Some(0.))
             .cursor(rune::Cursor::ResizeColumn)
             .hover(ACCENT.alpha(0.3))
@@ -516,21 +566,36 @@ fn sidebar(s: &State) -> El {
             }),
     )
 }
-fn toolbar(s: &State) -> El {
+
+const TOOLBAR_HEIGHT: f32 = 46.;
+
+fn toolbar(s: &State, insets: rune::ChromeInsets) -> El {
+    // Wayland caption buttons can sit on either side. Server frames need no inset.
+    let left = if cfg!(target_os = "macos") {
+        92.
+    } else {
+        insets.leading + 14.
+    };
     let mut bar = row()
         .window_drag()
-        .h(46.)
+        .h(TOOLBAR_HEIGHT)
+        .pr(insets.trailing)
         .w_full()
         .items_center()
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE);
     let brand = row()
         .w(s.width())
-        .pl(92.)
+        .pl(left)
         .pr(10.)
         .items_center()
         .gap(8.)
-        .child(rune::icon(&STACK, 19.).color(RED))
+        .child(
+            rune::icon(&STACK, 19.)
+                .color(RED)
+                .key("brand-icon")
+                .a11y_hidden(),
+        )
         .child(bold("Redwood", 14., FG));
     if s.url.is_empty() {
         return bar.child(brand);
@@ -539,14 +604,21 @@ fn toolbar(s: &State) -> El {
         .child(brand)
         .child(el().w(1.).h(20.).fill(LINE))
         .child(el().w(13.));
+    let mut pages = row()
+        .key("pages")
+        .role("tablist")
+        .label("Workspace")
+        .focus_group()
+        .no_focus_follows()
+        .items_center();
     for (page, icon, title, key) in [
-        (Page::Browser, &TREE, "Browser", "⌘1"),
-        (Page::Console, &TERM, "Console", "⌘2"),
-        (Page::Overview, &CHART, "Overview", "⌘3"),
+        (Page::Browser, &TREE, "Browser", '1'),
+        (Page::Console, &TERM, "Console", '2'),
+        (Page::Overview, &CHART, "Overview", '3'),
     ] {
         let active = page == s.page;
         let c = if active { FG } else { MUTED };
-        bar = bar.child(
+        pages = pages.child(
             interactive(
                 row()
                     .h(29.)
@@ -556,14 +628,18 @@ fn toolbar(s: &State) -> El {
                     .radius(6.)
                     .fill(if active { SURFACE } else { Color::TRANSPARENT })
                     .label(title)
-                    .help(format!("{title}  {key}"))
+                    .key(title)
+                    .role("tab")
+                    .focus_selected(active)
+                    .a11y_selected(active)
+                    .help(shortcut_hint(title, key))
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| s.navigate(page, tx)),
             )
             .child(glyph(icon, if active { ACCENT } else { MUTED }))
             .child(bold(title, 12.5, c)),
         )
     }
-    bar
+    bar.child(pages)
 }
 fn status(s: &State) -> El {
     let mut bar = row()
@@ -576,8 +652,19 @@ fn status(s: &State) -> El {
         .fill(PANEL);
     if let Some(error) = &s.error {
         return bar
-            .child(label(error, 12., RED).help(error).grow(1.).truncate())
-            .child(label("Dismiss", 12., FG).on_press(|s: &mut State| s.error = None));
+            .child(
+                label(error, 12., RED)
+                    .role("alert")
+                    .help(error)
+                    .grow(1.)
+                    .truncate(),
+            )
+            .child(
+                interactive(label("Dismiss", 12., FG))
+                    .role("button")
+                    .label("Dismiss error")
+                    .on_press(|s: &mut State| s.error = None),
+            );
     }
     let endpoint = url::Url::parse(&s.url)
         .ok()
@@ -603,7 +690,9 @@ fn status(s: &State) -> El {
     }
     if let Some(msg) = &s.notice {
         bar = bar.child(
-            label(msg, 11.5, GREEN)
+            interactive(label(msg, 11.5, GREEN))
+                .role("button")
+                .label(format!("{msg}. Dismiss notification"))
                 .max_w(190.)
                 .truncate()
                 .help(msg)
@@ -629,6 +718,13 @@ fn status(s: &State) -> El {
     bar
 }
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.press_on_return();
+    let title = match s.page {
+        Page::Connections => "Connection settings",
+        Page::Browser => "Key browser",
+        Page::Overview => "Server overview",
+        Page::Console => "Redis console",
+    };
     let body = match s.page {
         Page::Connections => profiles::view(s, cx),
         Page::Browser => browser::view(s, cx),
@@ -640,14 +736,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(BG)
-        .child(toolbar(s))
+        .child(toolbar(s, cx.chrome_insets()))
         .child(
-            row()
-                .grow(1.)
-                .min_h(0.)
-                .w_full()
-                .child(sidebar(s))
-                .child(col().grow(1.).min_w(0.).h_full().child(body)),
+            row().grow(1.).min_h(0.).w_full().child(sidebar(s)).child(
+                col()
+                    .key("workspace")
+                    .role("main")
+                    .label(title)
+                    .grow(1.)
+                    .min_w(0.)
+                    .h_full()
+                    .child(body),
+            ),
         );
     if !s.url.is_empty() || s.error.is_some() {
         root = root.child(status(s))
@@ -775,15 +875,26 @@ fn main() {
         on_key: Some(shortcut),
         ..AppSpec::new("Redwood", (1300., 810.), State::initial, view)
     };
-    rune::App::new(spec)
+    let app = rune::App::new(spec)
+        .tab_visits_controls(true)
         .on_close(State::shutdown)
-        .on_quit(State::shutdown)
-        .chrome(rune::Chrome {
-            traffic_lights: Some((15., 16.)),
-            drag_regions: true,
-            ..Default::default()
-        })
-        .run();
+        .on_quit(State::shutdown);
+    #[cfg(target_os = "linux")]
+    let app = {
+        rune::set_app_id("local.redwood.redis");
+        rune::set_app_icon(include_bytes!("../assets/redwood.png").as_slice())
+            .expect("valid embedded Redwood icon");
+        // Let Rune keep native decorations on X11 and Wayland compositors
+        // that provide them, and integrate the controls into our toolbar otherwise.
+        app.titlebar(rune::Titlebar::new(TOOLBAR_HEIGHT))
+    };
+    #[cfg(target_os = "macos")]
+    let app = app.chrome(rune::Chrome {
+        traffic_lights: Some((15., 16.)),
+        drag_regions: true,
+        ..Default::default()
+    });
+    app.run();
 }
 
 #[cfg(debug_assertions)]
@@ -886,4 +997,39 @@ fn preview(s: &mut State) {
         next: None,
     });
     s.show_detail = true;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn toolbar_clears_window_controls_on_either_side() {
+    for (leading, trailing) in [(0., 0.), (120., 0.), (0., 120.)] {
+        let state = State {
+            current: Session {
+                url: "redis://localhost".into(),
+                ..Default::default()
+            },
+            sidebar_width: 240.,
+            ..Default::default()
+        };
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, cx| toolbar(s, cx.chrome_insets()),
+            (1080., TOOLBAR_HEIGHT),
+            rune::Env::new(true, 1.),
+        );
+        let mut insets = rune::ChromeInsets::default();
+        insets.leading = leading;
+        insets.trailing = trailing;
+        rt.set_chrome_insets(insets);
+        rt.frame(0.);
+        let [x, _, _, _] = rt.presented("brand-icon").unwrap().0;
+        assert_eq!(x, leading + 14.);
+        let [x, _, w, _] = rt.presented("Overview").unwrap().0;
+        assert!(x + w <= 1080. - trailing);
+        let (x, y) = rt.find("Console").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.1);
+        assert!(rt.state.page == Page::Console);
+    }
 }

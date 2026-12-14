@@ -619,7 +619,7 @@ fn confirm(i: &Inspector) -> El {
         .border(1., RED.alpha(0.3))
         .radius(9.)
         .padding(18.)
-        .child(bold(heading, 15., FG))
+        .child(bold(heading, 15., FG).role("alert"))
         .child(mono(target, 13., RED).w_full().truncate_middle())
         .child(label("This cannot be undone.", 13., MUTED))
         .child(
@@ -678,6 +678,11 @@ fn metadata_form(i: &Inspector) -> El {
                 if exp { "Seconds" } else { "Key" },
                 |s| &mut s.inspector.name,
             )
+            .label(if exp {
+                "Expire after, seconds"
+            } else {
+                "New key name"
+            })
             .on_submit(|s: &mut State, _| save(s)),
         );
     if exp {
@@ -709,6 +714,7 @@ fn form_row(title: &str, field: El) -> El {
 fn create_form(i: &Inspector) -> El {
     let mut kinds = row()
         .role("radiogroup")
+        .focus_group()
         .label("Data type")
         .h(32.)
         .padding(2.)
@@ -731,6 +737,7 @@ fn create_form(i: &Inspector) -> El {
                 .label(title)
                 .role("radio")
                 .checked(selected)
+                .focus_selected(selected)
                 .h_full()
                 .center()
                 .gap(6.)
@@ -755,6 +762,7 @@ fn create_form(i: &Inspector) -> El {
         &mut s.inspector.name
     })
     .label("Key name")
+    .required(true)
     .font(TextStyle::new(13., 440.).mono())
     .on_submit(|s: &mut State, tx| {
         tx.focus(
@@ -850,8 +858,21 @@ fn code(i: &Inspector, source: &str, readonly: bool, json: bool, cx: &Cx<State>)
                 .py(12.)
                 .pr(18.)
                 .gap(14.)
-                .child(gutter.w(44.).pr(10.).border_sides([0., 1., 0., 0.], LINE))
-                .child(field.key("value-editor").w(0.).min_w(0.).grow(1.)),
+                .child(
+                    gutter
+                        .a11y_hidden()
+                        .w(44.)
+                        .pr(10.)
+                        .border_sides([0., 1., 0., 0.], LINE),
+                )
+                .child(
+                    field
+                        .key("value-editor")
+                        .focus_ring(2., 2., ACCENT)
+                        .w(0.)
+                        .min_w(0.)
+                        .grow(1.),
+                ),
         )
 }
 
@@ -1163,7 +1184,13 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
                 12.,
                 MUTED,
             ))
-            .child(label(&c.message, 12., MUTED).truncate().grow(1.).min_w(0.))
+            .child(
+                label(&c.message, 12., MUTED)
+                    .role("status")
+                    .truncate()
+                    .grow(1.)
+                    .min_w(0.),
+            )
             .child(button("Cancel", cancel_document).key("cancel-value"))
             .child(primary("Save", save).key("save-value").disabled(!i.dirty()));
         return frame
@@ -1219,6 +1246,7 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
         ))
         .child(
             label(&c.message, 12., MUTED)
+                .role("status")
                 .truncate()
                 .grow(1.)
                 .min_w(0.)
@@ -1508,6 +1536,10 @@ fn table(i: &Inspector, read_only: bool) -> El {
         .child(el().w(if read_only { 0. } else { 32. }));
     let mut rows = col()
         .key("collection-rows")
+        .role("list")
+        .label("Collection entries")
+        .focus_group()
+        .no_focus_follows()
         .w_full()
         .min_h(0.)
         .grow(1.)
@@ -1520,8 +1552,10 @@ fn table(i: &Inspector, read_only: bool) -> El {
             continue;
         }
         count += 1;
+        let target = format!("{left} {}", preview(a));
         let mut entry = row()
             .key(format!("entry-{n}"))
+            .role("listitem")
             .w_full()
             .h(32.)
             .center_y()
@@ -1540,6 +1574,14 @@ fn table(i: &Inspector, read_only: bool) -> El {
                 .h_full()
                 .role("button")
                 .focusable(true)
+                .focus_ring(2., -2., ACCENT)
+                .key(format!("open-entry-{n}"))
+                .label(format!("Open {target}"))
+                .description(if right.is_empty() {
+                    String::new()
+                } else {
+                    format!("{right} {}", preview(b))
+                })
                 .on_press(open(Mode::Entry(n))),
             );
         if !read_only {
@@ -1551,7 +1593,8 @@ fn table(i: &Inspector, read_only: bool) -> El {
                             .size(26., 26.)
                             .center()
                             .radius(4.)
-                            .label("Remove entry")
+                            .key(format!("remove-entry-{n}"))
+                            .label(format!("Remove {target}"))
                             .on_press(open(Mode::Remove(n))),
                     )
                     .hover(RED.alpha(0.12))

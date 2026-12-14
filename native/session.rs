@@ -672,10 +672,24 @@ impl State {
                     } else {
                         None
                     };
+                    // Announce user-requested results, never command contents or periodic stats.
+                    let announcement = match &event {
+                        Event::Connected(_, db, ..) => Some(format!("Connected to db{db}")),
+                        Event::Selected(db, _) => Some(format!("Switched to db{db}")),
+                        Event::Reply(Response::Output(_)) => {
+                            Some("Command finished. Reply available.".into())
+                        }
+                        Event::Exported(msg) => Some(msg.clone()),
+                        _ => None,
+                    };
                     self.receive(event);
+                    if let Some(msg) = announcement {
+                        tx.announce(msg, rune::LiveRegion::Polite);
+                    }
                     if let Some(key) = show
                         && self.inspector.key() == Some(&key)
                     {
+                        tx.announce(format!("Opened {key}"), rune::LiveRegion::Polite);
                         tx.scroll_into_view(format!("k:{key}"));
                     }
                 }

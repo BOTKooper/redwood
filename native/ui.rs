@@ -207,6 +207,11 @@ glyph!(
 pub fn glyph(i: &'static Icon, c: Color) -> El {
     icon(i, 16.).color(c)
 }
+pub fn shortcut_hint(title: &str, key: char) -> String {
+    let chord = rune::Chord::new(rune::ChordKey::Char(key)).with(rune::ChordMod::Primary);
+    format!("{title}  {}", chord.label())
+}
+
 pub fn icon_btn(i: &'static Icon, title: &str, f: impl Fn(&mut State) + 'static) -> El {
     icon_button_without_hint(i, title, f).help(title)
 }

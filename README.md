@@ -1,14 +1,45 @@
 # Redwood
 
-A personal Redis desktop client built with Rust and [Rune](https://github.com/anomalyco/rune). The active implementation lives in [native](native).
+A personal Redis desktop client for Linux and macOS built with Rust and [Rune](https://github.com/anomalyco/rune). The active implementation lives in [native](native).
 
 ![Redwood browsing a Redis hash with the namespace tree and open key tabs](docs/browser.png)
+
+## Install on Linux x86_64
+
+Download the AppImage or tarball and its matching `.sha256` file from [GitHub Releases](https://github.com/BOTKooper/redwood/releases) or the **Build Redwood** workflow artifacts. Both builds support Wayland and X11. They use Ubuntu 24.04 as the build environment and require compatible system libraries, including glibc and OpenSSL 3. If your distribution has different libraries, [build from source](#build-on-linux).
+
+To run the AppImage, open a terminal in the download directory and substitute the version you downloaded.
+
+```sh
+image=Redwood-0.1.4-linux-x86_64.AppImage
+sha256sum --check "$image.sha256"
+chmod +x "$image"
+"./$image"
+```
+
+If FUSE is unavailable, run `APPIMAGE_EXTRACT_AND_RUN=1 "./$image"`.
+
+For the tarball, extract the archive and run `bin/redwood`, or install it for your user with the following commands in the download directory. Use the version you downloaded.
+
+```sh
+archive=Redwood-0.1.4-linux-x86_64.tar.gz
+sha256sum --check "$archive.sha256"
+mkdir -p "$HOME/.local"
+tar -xzf "$archive" -C "$HOME/.local"
+"$HOME/.local/bin/redwood"
+```
+
+The archive includes a launcher and icon. For the launcher, make sure `~/.local/bin` is on your desktop session’s `PATH`. Install `secret-tool` and a Secret Service keyring to store passwords securely. File export uses your desktop’s XDG file chooser portal.
+
+On Wayland, Redwood keeps server-side decorations when the compositor provides them. Otherwise it draws window controls in the toolbar using the desktop button layout. To override the automatic choice, launch with `RUNE_LINUX_FRAME=1` for integrated controls or `RUNE_LINUX_FRAME=0` for the native or toolkit frame.
 
 ## Install on Apple Silicon
 
 Download the DMG from [GitHub Releases](https://github.com/BOTKooper/redwood/releases/latest), open it and drag Redwood to Applications. Builds are ad hoc signed and not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch attempt.
 
 ## Screenshots
+
+On Linux, use Ctrl wherever this guide shows ⌘, including Ctrl-click for selection. ⇧ means Shift.
 
 **Inspect a large JSON value.** Press ⌘F to search the value or ⇧⌘F to filter keys. Choose **Edit** to work on the whole document.
 
@@ -18,9 +49,27 @@ Download the DMG from [GitHub Releases](https://github.com/BOTKooper/redwood/rel
 
 ![Overview with a point in time selected across four charts and Redis server information below](docs/overview.png)
 
+## Build on Linux
+
+Install Rust with rustup. The repository pins the toolchain for both platforms. On Ubuntu 24.04, install the build dependencies and optional password helper with the following command.
+
+```sh
+sudo apt install build-essential pkg-config libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libsecret-tools
+```
+
+On Arch Linux, use `base-devel`, `openssl`, `libxkbcommon`, `libxkbcommon-x11`, `wayland` and `libsecret`. Use a desktop with working graphics drivers. To run locally or produce a release archive and SHA-256 checksum in `target/`, use the following commands.
+
+```sh
+cargo run --locked
+cargo build --release --locked
+scripts/linux.sh
+```
+
+For an x86_64 AppImage, install `curl` and `squashfs-tools`, then run `scripts/appimage.sh` after `scripts/linux.sh`. The script verifies the pinned AppImage runtime before packaging the archive contents.
+
 ## Run on macOS
 
-Use a recent Rust toolchain and the Xcode command line tools. The first build fetches the pinned Rune revision and compiles its renderer.
+Use rustup and the Xcode command line tools. The first build fetches the pinned Rune revision and compiles its renderer.
 
 ```sh
 cargo build --release --locked
@@ -28,13 +77,13 @@ scripts/bundle.sh release
 open target/Redwood.app
 ```
 
-Run `scripts/dmg.sh` after bundling to create the disk image and SHA-256 checksum. The **Build macOS DMG** workflow can also be run manually to download a build from Actions. To publish a release, update the package version in Cargo.toml and Cargo.lock, commit and push to main, then push a matching tag such as `v0.1.0`.
+Run `scripts/dmg.sh` after bundling to create the disk image and SHA-256 checksum. The **Build Redwood** workflow tests and packages both platforms on pull requests, manual runs and version tags. It launches the AppImage on a virtual X11 display and uploads the AppImage, tarball, DMG and their checksums as artifacts. Run it manually to download builds from Actions. To publish a release, update the package version in Cargo.toml and Cargo.lock, commit and push to main, then push a matching tag such as `v0.1.0`.
 
 For development, use `cargo run`. The app talks directly to Redis. It needs no web server or separate runtime.
 
 ## Connect
 
-Paste a URL such as `redis://localhost:6379/0` or `rediss://alice@cache.example.org:6380/1`. The last number selects the database. Use **Save** to keep a profile and **Connect** to open it. Saved profiles live in `~/Library/Application Support/Redwood/connections.json` on macOS. TLS uses system trust.
+Paste a URL such as `redis://localhost:6379/0` or `rediss://alice@cache.example.org:6380/1`. The last number selects the database. Use **Save** to keep a profile and **Connect** to open it. Saved profiles live in `~/Library/Application Support/Redwood/connections.json` on macOS and `$XDG_CONFIG_HOME/redwood/connections.json` (default `~/.config/redwood/connections.json`) on Linux. TLS uses system trust.
 
 Redwood remembers passwords on **Save** or after a successful connection. Leave the password field empty to use the saved credential, type a replacement to update it, or use **Forget** to remove it. Passwords are scoped to the profile name, Redis endpoint, ACL user, TLS mode and SSH host. Changing the database on the same server keeps the password.
 
@@ -61,6 +110,15 @@ For Redis Cluster, connect to a seed on db0. The client uses INFO and CLUSTER SL
 - The console supports Tab completion for commands and loaded keys. Quote arguments containing spaces. Recognized destructive commands ask for confirmation. Other commands, including scripts, execute on Return. Each command gets a fresh connection to the selected database, so transactions and subscriptions do not span commands. History is held in memory. Long replies have a shortened preview and Copy takes up to 256 KiB.
 - Overview samples server metrics every three seconds while visible. Hover over any chart to inspect all four readings at that local time. Move away to resume live values. TTL countdowns are local estimates. Reload to see changes made by another client.
 
+## Keyboard and accessibility
+
+Press F6 or Shift+F6 to move between the connection list, key browser and main workspace. Use Tab and Shift+Tab between controls. Within a group such as databases or keys, use the arrows to move focus and Space or Return to activate. The key tree, selection state and actions are available through macOS Accessibility and Linux AT-SPI.
+
+- In the key tree, use Left and Right on a namespace to collapse or expand it.
+- In the table, Space selects a key and Return opens it. Home and End reach the first and last loaded rows. Focus a column heading and press Return to sort.
+- On the sidebar divider, use the arrow keys to resize the sidebar.
+- In Overview, focus the chart and use the arrow keys to review samples. Home and End jump to the oldest and newest samples. Tab away to resume live readings.
+
 | Shortcut | Action |
 | --- | --- |
 | ⌘1 / ⌘2 / ⌘3 | Browser / Console / Overview |
@@ -83,7 +141,7 @@ Designed for Redis 6.0.6 or later. Atomic editor writes use EVAL. Sentinel disco
 `cargo test` runs offline tests. The following integration tests are opt-in. Use a disposable loopback instance for the write tests.
 
 ```sh
-REDWOOD_TEST_URL=redis://127.0.0.1:16389/0 cargo test roundtrip -- --ignored --skip cluster_roundtrip --test-threads=1
+REDWOOD_TEST_URL=redis://127.0.0.1:16389/0 cargo test roundtrip -- --ignored --skip cluster_roundtrip --skip password_reconnect --skip keychain --test-threads=1
 REDWOOD_READ_URL=redis://127.0.0.1:16389/0 cargo test browse_read_only -- --ignored
 cargo clippy --all-targets -- -D warnings
 cargo run -- --scene browser --snap /tmp/redwood.png

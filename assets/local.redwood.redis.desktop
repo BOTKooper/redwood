@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Redwood
+Comment=Browse and edit Redis databases
+Exec=redwood
+Icon=local.redwood.redis
+StartupWMClass=local.redwood.redis
+Terminal=false
+Categories=Development;Database;
+Keywords=Redis;Cache;

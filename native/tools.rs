@@ -405,12 +405,19 @@ fn entry_view(i: usize, entry: &Entry) -> El {
         );
     if !entry.hidden {
         line = line
-            .child(reuse(&entry.command).key(format!("reuse-command-{i}")))
-            .child(action("Copy command", move |s, tx| {
-                if let Some(item) = s.tools.log.get(i).filter(|e| !e.hidden) {
-                    tx.copy(&item.command);
-                }
-            }));
+            .child(
+                reuse(&entry.command)
+                    .label(format!("Reuse command {}", i + 1))
+                    .key(format!("reuse-command-{i}")),
+            )
+            .child(
+                action("Copy command", move |s, tx| {
+                    if let Some(item) = s.tools.log.get(i).filter(|e| !e.hidden) {
+                        tx.copy(&item.command);
+                    }
+                })
+                .label(format!("Copy command {}", i + 1)),
+            );
     }
     if entry.reply.is_some() {
         line = line
@@ -420,7 +427,8 @@ fn entry_view(i: usize, entry: &Entry) -> El {
                         tx.copy(reply);
                     }
                 })
-                .key(format!("copy-reply-{i}")),
+                .key(format!("copy-reply-{i}"))
+                .label(format!("Copy reply {}", i + 1)),
             )
             .child(mono(format!("{} ms", entry.elapsed_ms), 11., MUTED).ml(8.));
     }
@@ -557,7 +565,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
         .gap(12.)
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold("Console", 15., FG))
+        .child(bold("Console", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED))
         .child(spacer())
         .child(label("Each command uses a new connection", 12., MUTED));
@@ -598,6 +606,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
         &mut s.tools.command
     })
     .label("Redis command")
+    .landmark_entry()
     .font(tok::TextStyle::new(13., 450.).mono())
     .on_input_key(|s: &mut State, e, _| match e.key {
         InputKey::Up => s.tools.recall(true),
@@ -636,7 +645,13 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .items_center()
                 .gap(8.)
                 .pb(7.)
-                .child(bold(message, 13., RED).grow(1.).min_w(0.).wrap())
+                .child(
+                    bold(message, 13., RED)
+                        .role("alert")
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap(),
+                )
                 .child(button("Cancel", |s| s.tools.cancel_confirmation()).key("cancel-command"))
                 .child(
                     danger("Confirm", |_| {})
@@ -652,7 +667,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .w_full()
                 .gap(10.)
                 .items_center()
-                .child(mono("›", 20., ACCENT))
+                .child(mono("›", 20., ACCENT).a11y_hidden())
                 .child(col().grow(1.).min_w(0.).child(prompt))
                 .child(
                     primary("Run", |_| {})
@@ -719,6 +734,7 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
             .stroke([[x - 0.1, y], [x + 0.1, y]], 5.5, color);
     }
     canvas(shape)
+        .a11y_hidden()
         .key(key)
         .w_full()
         .h(36.0)
@@ -780,7 +796,44 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
             .child(sparkline(&s.tools, index, color, cx));
         strip = strip.child(metric);
     }
+    // The four plots share a cursor. Expose one time axis to keyboard and
+    // assistive technology users, with all readings for the same instant.
+    let Some(last) = s.tools.samples.len().checked_sub(1) else {
+        return strip;
+    };
+    let current = s.tools.hover.map_or(last, |(_, i)| i.min(last));
+    let sample = &s.tools.samples[current];
+    let [keys, bytes, ops, clients] = sample.values;
+    let mut reading = format!("{}, {keys} keys", sample.time.format("%H:%M:%S"));
+    if !stats.info.is_empty() {
+        reading.push_str(&format!(
+            ", {bytes} bytes, {ops} commands per second, {clients} clients"
+        ));
+    }
     strip
+        .key("activity-history")
+        .role("slider")
+        .label("Server activity history")
+        .description(
+            "Use the arrow keys to review samples. Leave the chart to resume live updates.",
+        )
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2., -2., ACCENT)
+        .range_value(current as f64, 0., last as f64)
+        .range_step(1.)
+        .a11y_value(reading)
+        .on_step(move |s: &mut State, delta, _| {
+            s.tools.hover = Some((0, current.saturating_add_signed(delta as isize).min(last)))
+        })
+        .on_step_limit(move |s: &mut State, end, _| {
+            s.tools.hover = Some((0, if end { last } else { 0 }))
+        })
+        .on_focus_change(|s: &mut State, focused, _| {
+            if !focused {
+                s.tools.clear_hover()
+            }
+        })
 }
 
 fn info_rows<'a>(
@@ -873,7 +926,7 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         .gap(12.)
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold("Overview", 15., FG))
+        .child(bold("Overview", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED));
     if !s.stats.version.is_empty() {
         header = header.child(label(format!("Redis {}", s.stats.version), 12., MUTED))

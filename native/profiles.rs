@@ -32,13 +32,21 @@ pub struct Profiles {
 }
 
 fn location() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("No home directory for saved connections")?;
-    let dir = if cfg!(target_os = "macos") {
-        "Library/Application Support/Redwood"
-    } else {
-        ".config/redwood"
-    };
-    Ok(PathBuf::from(home).join(dir).join("connections.json"))
+    profile_path(
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+    )
+    .context("No home directory for saved connections")
+}
+
+fn profile_path(home: Option<PathBuf>, config: Option<PathBuf>) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return Some(home?.join("Library/Application Support/Redwood/connections.json"));
+    }
+    let base = config
+        .filter(|path| path.is_absolute())
+        .or_else(|| home.map(|path| path.join(".config")))?;
+    Some(base.join("redwood/connections.json"))
 }
 
 fn read_profiles() -> Result<Vec<Profile>> {
@@ -453,6 +461,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         |s| &mut s.profiles.endpoint,
     )
     .label("Redis URL")
+    .required(true)
     .font(tok::TextStyle::new(13., 430.).mono())
     .on_input_paste(|s: &mut State, data, _| {
         if !data.text().contains("://") {
@@ -616,7 +625,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .px(20.)
         .items_center()
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold(title, 16., FG));
+        .child(bold(title, 16., FG).role("heading").level(1));
     if !s.url.is_empty() {
         header = header.child(spacer()).child(
             button("Done", |_| {})
@@ -663,7 +672,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             "Block edits and restrict console commands for this connection.",
         ));
     if let Some(err) = &p.load_error {
-        form = form.child(label(err, 12., RED).w_full().wrap());
+        form = form.child(label(err, 12., RED).role("alert").w_full().wrap());
     }
     let footer = col()
         .w_full()
@@ -694,6 +703,34 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_connections_use_the_platform_config_directory() {
+        let home = PathBuf::from("/home/test");
+        let custom = PathBuf::from("/config");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                profile_path(Some(home.clone()), Some(custom)),
+                Some(home.join("Library/Application Support/Redwood/connections.json"))
+            );
+        } else {
+            assert_eq!(
+                profile_path(None, Some(custom.clone())),
+                Some(custom.join("redwood/connections.json"))
+            );
+            for config in [
+                None,
+                Some(PathBuf::from("")),
+                Some(PathBuf::from("relative")),
+            ] {
+                assert_eq!(
+                    profile_path(Some(home.clone()), config),
+                    Some(home.join(".config/redwood/connections.json"))
+                );
+            }
+        }
+        assert_eq!(profile_path(None, None), None);
+    }
+
     #[test]
     fn credentials_are_removed_and_round_trip() {
         let (endpoint, password) =
