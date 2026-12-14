@@ -54,10 +54,10 @@ On Linux, use Ctrl wherever this guide shows ⌘, including Ctrl-click for selec
 Install Rust with rustup. The repository pins the toolchain for both platforms. On Ubuntu 24.04, install the build dependencies and optional password helper with the following command.
 
 ```sh
-sudo apt install build-essential pkg-config libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libsecret-tools
+sudo apt install build-essential pkg-config libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxi6 libx11-xcb1 libwayland-dev libsecret-tools
 ```
 
-On Arch Linux, use `base-devel`, `openssl`, `libxkbcommon`, `libxkbcommon-x11`, `wayland` and `libsecret`. Use a desktop with working graphics drivers. To run locally or produce a release archive and SHA-256 checksum in `target/`, use the following commands.
+On Arch Linux, use `base-devel`, `openssl`, `libxkbcommon`, `libxkbcommon-x11`, `libxcursor`, `libxi`, `libx11`, `wayland` and `libsecret`. Use a desktop with working graphics drivers. To run locally or produce a release archive and SHA-256 checksum in `target/`, use the following commands.
 
 ```sh
 cargo run --locked

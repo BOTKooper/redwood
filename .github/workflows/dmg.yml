@@ -36,7 +36,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev fonts-dejavu-core desktop-file-utils mesa-vulkan-drivers libvulkan1 squashfs-tools curl xvfb xauth xdotool
+          sudo apt-get install -y --no-install-recommends libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxi6 libx11-xcb1 libwayland-dev fonts-dejavu-core desktop-file-utils mesa-vulkan-drivers libvulkan1 squashfs-tools curl xvfb xauth xdotool
           desktop-file-validate assets/local.redwood.redis.desktop
       - run: rustup toolchain install
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
