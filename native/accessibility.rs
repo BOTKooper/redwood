@@ -102,6 +102,29 @@ fn history_keyboard() {
 }
 
 #[test]
+fn keyboard_history_survives_pointer_exit() {
+    for (key, expected) in [(Key::Home, 0.), (Key::Left, 22.)] {
+        let mut rt = scene(|s| tools::preview_metrics(s, false));
+        let [x, y, w, h] = rt.presented("chart-0").unwrap().0;
+        rt.pointer_move(x + w - 1., y + h / 2.);
+        rt.frame(0.01);
+        assert!(rt.find("sample-time").is_some());
+        focus(&mut rt, "activity-history");
+        press(&mut rt, key);
+        rt.pointer_move(10., 10.);
+        rt.frame(0.3);
+        assert_eq!(rt.presented_focus_key(), Some("activity-history"));
+        let tree = rt.accessibility_json();
+        assert_eq!(
+            node(&tree, "activity-history").unwrap()["range"][0],
+            expected
+        );
+        press(&mut rt, Key::Tab);
+        assert!(rt.find("sample-time").is_none());
+    }
+}
+
+#[test]
 fn landmarks() {
     let mut rt = scene(|_| {});
     for id in [

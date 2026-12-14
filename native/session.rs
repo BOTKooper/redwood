@@ -343,7 +343,7 @@ impl State {
     }
     fn park_current(&mut self, next: Session) {
         self.tools.cancel_confirmation();
-        self.tools.clear_hover();
+        self.tools.clear_cursor();
         self.browser.cancel_review();
         if self.page == Page::Connections {
             self.page = self.previous_page();
@@ -512,7 +512,8 @@ impl State {
             cursor: String::new(),
         });
     }
-    fn receive(&mut self, event: Event) {
+    // Only an accepted detail reply should move the tree or announce a key.
+    fn receive(&mut self, event: Event) -> Option<&str> {
         match event {
             Event::Batch(report) => {
                 self.batch = None;
@@ -596,10 +597,10 @@ impl State {
                 Response::Detail(d) => {
                     self.loading_key = None;
                     if std::mem::take(&mut self.ignore_detail) && !self.committed {
-                        return;
+                        return None;
                     }
                     if matches!(self.navigation, Some(Navigation::Key(_))) && !self.committed {
-                        return;
+                        return None;
                     }
                     if !self.recent.contains(&d.key) {
                         if self.recent.len() == 4 {
@@ -610,7 +611,8 @@ impl State {
                     self.current.browser.update(&d, self.current.committed);
                     self.committed = false;
                     self.inspector.load(d);
-                    self.show_detail = true
+                    self.show_detail = true;
+                    return self.inspector.key();
                 }
                 Response::Changed(key) => {
                     let same = self.inspector.key() == key.as_deref();
@@ -634,6 +636,7 @@ impl State {
                 Response::Output(out) => self.tools.output(out),
             },
         }
+        None
     }
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let mut changed = self.batch.is_some();
@@ -667,11 +670,6 @@ impl State {
             changed = true;
             match reply {
                 Ok(event) => {
-                    let show = if let Event::Reply(Response::Detail(d)) = &event {
-                        Some(d.key.clone())
-                    } else {
-                        None
-                    };
                     // Announce user-requested results, never command contents or periodic stats.
                     let announcement = match &event {
                         Event::Connected(_, db, ..) => Some(format!("Connected to db{db}")),
@@ -682,13 +680,11 @@ impl State {
                         Event::Exported(msg) => Some(msg.clone()),
                         _ => None,
                     };
-                    self.receive(event);
+                    let opened = self.receive(event);
                     if let Some(msg) = announcement {
                         tx.announce(msg, rune::LiveRegion::Polite);
                     }
-                    if let Some(key) = show
-                        && self.inspector.key() == Some(&key)
-                    {
+                    if let Some(key) = opened {
                         tx.announce(format!("Opened {key}"), rune::LiveRegion::Polite);
                         tx.scroll_into_view(format!("k:{key}"));
                     }
@@ -752,7 +748,7 @@ impl State {
             changed |= self.inspector.tick(tx)
         }
         if self.page != Page::Overview {
-            self.tools.clear_hover()
+            self.tools.clear_cursor()
         }
         if self.page == Page::Overview {
             if now >= self.next_refresh && !self.busy {
@@ -850,6 +846,27 @@ mod tests {
             "reload keeps the current value"
         );
         assert_eq!(requests.try_iter().count(), 4);
+    }
+
+    #[test]
+    fn discarded_reload_does_not_report_the_previous_key_as_opened() {
+        let detail = |key: &str| {
+            Event::Reply(Response::Detail(Detail {
+                key: key.into(),
+                kind: "string".into(),
+                rows: vec![(String::new(), "value".into())],
+                ..Default::default()
+            }))
+        };
+        let mut s = State::default();
+        assert_eq!(s.receive(detail("a")), Some("a"));
+        s.navigation = Some(Navigation::Key("b".into()));
+        assert_eq!(s.receive(detail("a")), None);
+        assert_eq!(s.inspector.key(), Some("a"));
+        s.navigation = None;
+        assert_eq!(s.receive(detail("b")), Some("b"));
+        s.ignore_detail = true;
+        assert_eq!(s.receive(detail("b")), None);
     }
 
     #[test]
