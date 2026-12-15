@@ -1,7 +1,8 @@
-name: Build macOS DMG
+name: Build Redwood
 on:
   push:
     tags: ['v*']
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -9,7 +10,15 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: ubuntu-24.04
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -17,30 +26,61 @@ jobs:
           persist-credentials: false
       - name: Check platform and release version
         run: |
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = "${{ matrix.arch }}"
           version=$(awk -F '"' '/^version *=/ {print $2; exit}' Cargo.toml)
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Release tag must be v$version"
             exit 1
           fi
-      - name: Install Rust
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
-          rustup toolchain install 1.99.1 --profile minimal
-          rustup override set 1.99.1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxi6 libx11-xcb1 libwayland-dev fonts-dejavu-core desktop-file-utils mesa-vulkan-drivers libvulkan1 squashfs-tools curl xvfb xauth xdotool
+          desktop-file-validate assets/local.redwood.redis.desktop
+      - run: rustup toolchain install
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target/release
-          key: macos-arm64-1.99.1-${{ hashFiles('Cargo.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: scripts/bundle.sh release
-      - run: scripts/dmg.sh
+      - name: Package macOS
+        if: runner.os == 'macOS'
+        run: |
+          scripts/bundle.sh release
+          scripts/dmg.sh
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          scripts/linux.sh
+          scripts/appimage.sh
+          cd target
+          sha256sum --check *.tar.gz.sha256 *.AppImage.sha256
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a bash -ec '
+            ./Redwood-*.AppImage &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true" EXIT
+            timeout 30 xdotool search --sync --onlyvisible --name Redwood
+            kill -0 "$pid"
+          '
+      - name: Check packaging cleanup
+        shell: bash
+        run: |
+          shopt -s nullglob
+          for stage in target/.linux.* target/.appimage.* target/.dmg.*; do
+            echo "::error::Packaging left $stage behind"
+            exit 1
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: Redwood-arm64
-          path: target/Redwood-*.dmg*
+          name: Redwood-${{ matrix.arch }}
+          path: target/Redwood-*.*
           if-no-files-found: error
           compression-level: 0
 
@@ -53,13 +93,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: Redwood-arm64
+          pattern: Redwood-*
+          merge-multiple: true
       - name: Verify and publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check *.dmg.sha256
+          sha256sum --check *.dmg.sha256 *.tar.gz.sha256 *.AppImage.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Redwood $GITHUB_REF_NAME" --generate-notes \
-            --notes "For Apple Silicon Macs. Open the DMG and drag Redwood to Applications. This build is ad hoc signed and has not been notarized by Apple." \
-            *.dmg *.dmg.sha256
+            --notes "On Linux x86_64, make the AppImage executable and launch it, or extract the tar.gz and run bin/redwood. On Apple Silicon, open the DMG and drag Redwood to Applications. The Mac build is ad hoc signed and has not been notarized by Apple." \
+            *.dmg *.dmg.sha256 *.tar.gz *.tar.gz.sha256 *.AppImage *.AppImage.sha256

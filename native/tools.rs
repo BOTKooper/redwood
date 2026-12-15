@@ -10,6 +10,12 @@ const RUNNING_DELAY: Duration = Duration::from_millis(150);
 const MAX_HISTORY: usize = 60;
 const MAX_SAMPLES: usize = 60;
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HistorySource {
+    Chart(usize),
+    Keyboard,
+}
+
 #[derive(Default)]
 pub struct Tools {
     command: TextEdit,
@@ -20,7 +26,7 @@ pub struct Tools {
     position: Option<usize>,
     draft: String,
     samples: VecDeque<Sample>,
-    hover: Option<(usize, usize)>,
+    cursor: Option<(HistorySource, usize)>,
     confirm: Option<String>,
 }
 
@@ -70,14 +76,14 @@ impl Tools {
         });
         if self.samples.len() > MAX_SAMPLES {
             self.samples.pop_front();
-            if let Some((_, i)) = &mut self.hover {
+            if let Some((_, i)) = &mut self.cursor {
                 *i = i.saturating_sub(1)
             }
         }
     }
 
-    pub fn clear_hover(&mut self) {
-        self.hover = None;
+    pub fn clear_cursor(&mut self) {
+        self.cursor = None;
     }
     pub fn cancel_confirmation(&mut self) {
         self.confirm = None;
@@ -405,12 +411,19 @@ fn entry_view(i: usize, entry: &Entry) -> El {
         );
     if !entry.hidden {
         line = line
-            .child(reuse(&entry.command).key(format!("reuse-command-{i}")))
-            .child(action("Copy command", move |s, tx| {
-                if let Some(item) = s.tools.log.get(i).filter(|e| !e.hidden) {
-                    tx.copy(&item.command);
-                }
-            }));
+            .child(
+                reuse(&entry.command)
+                    .label(format!("Reuse command {}", i + 1))
+                    .key(format!("reuse-command-{i}")),
+            )
+            .child(
+                action("Copy command", move |s, tx| {
+                    if let Some(item) = s.tools.log.get(i).filter(|e| !e.hidden) {
+                        tx.copy(&item.command);
+                    }
+                })
+                .label(format!("Copy command {}", i + 1)),
+            );
     }
     if entry.reply.is_some() {
         line = line
@@ -420,7 +433,8 @@ fn entry_view(i: usize, entry: &Entry) -> El {
                         tx.copy(reply);
                     }
                 })
-                .key(format!("copy-reply-{i}")),
+                .key(format!("copy-reply-{i}"))
+                .label(format!("Copy reply {}", i + 1)),
             )
             .child(mono(format!("{} ms", entry.elapsed_ms), 11., MUTED).ml(8.));
     }
@@ -557,7 +571,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
         .gap(12.)
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold("Console", 15., FG))
+        .child(bold("Console", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED))
         .child(spacer())
         .child(label("Each command uses a new connection", 12., MUTED));
@@ -598,6 +612,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
         &mut s.tools.command
     })
     .label("Redis command")
+    .landmark_entry()
     .font(tok::TextStyle::new(13., 450.).mono())
     .on_input_key(|s: &mut State, e, _| match e.key {
         InputKey::Up => s.tools.recall(true),
@@ -636,7 +651,13 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .items_center()
                 .gap(8.)
                 .pb(7.)
-                .child(bold(message, 13., RED).grow(1.).min_w(0.).wrap())
+                .child(
+                    bold(message, 13., RED)
+                        .role("alert")
+                        .grow(1.)
+                        .min_w(0.)
+                        .wrap(),
+                )
                 .child(button("Cancel", |s| s.tools.cancel_confirmation()).key("cancel-command"))
                 .child(
                     danger("Confirm", |_| {})
@@ -652,7 +673,7 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                 .w_full()
                 .gap(10.)
                 .items_center()
-                .child(mono("›", 20., ACCENT))
+                .child(mono("›", 20., ACCENT).a11y_hidden())
                 .child(col().grow(1.).min_w(0.).child(prompt))
                 .child(
                     primary("Run", |_| {})
@@ -710,7 +731,7 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
             .stroke(points.clone(), 1.65, color)
             .stroke([[last[0] - 0.5, last[1]], *last], 4.25, color);
     }
-    if let Some((_, i)) = tools.hover
+    if let Some((_, i)) = tools.cursor
         && let Some(&[x, y]) = points.get(i)
     {
         shape = shape
@@ -719,20 +740,30 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
             .stroke([[x - 0.1, y], [x + 0.1, y]], 5.5, color);
     }
     canvas(shape)
+        .a11y_hidden()
         .key(key)
         .w_full()
         .h(36.0)
         .on_pointer_move_local(move |s: &mut State, p, tx| {
-            let next = nearest_sample(p.x, width, s.tools.samples.len()).map(|i| (index, i));
-            if s.tools.hover == next {
+            if matches!(s.tools.cursor, Some((HistorySource::Keyboard, _))) {
+                tx.live_only();
+                return;
+            }
+            let next = nearest_sample(p.x, width, s.tools.samples.len())
+                .map(|i| (HistorySource::Chart(index), i));
+            if s.tools.cursor == next {
                 tx.live_only()
             } else {
-                s.tools.hover = next
+                s.tools.cursor = next
             }
         })
         .on_hover_change(move |s: &mut State, inside, _| {
-            if !inside && s.tools.hover.is_some_and(|(chart, _)| chart == index) {
-                s.tools.clear_hover()
+            if !inside
+                && s.tools
+                    .cursor
+                    .is_some_and(|(chart, _)| chart == HistorySource::Chart(index))
+            {
+                s.tools.clear_cursor()
             }
         })
 }
@@ -755,7 +786,7 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
         let mut title = label(name, 12., MUTED);
         let mut value = value;
         let mut ink = FG;
-        if let Some((chart, i)) = s.tools.hover
+        if let Some((chart, i)) = s.tools.cursor
             && let Some(sample) = s.tools.samples.get(i)
         {
             ink = color;
@@ -764,7 +795,7 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
             } else {
                 sample.values[index].to_string()
             };
-            if chart == index {
+            if chart == HistorySource::Chart(index) {
                 title = bold(name, 12., color);
             }
         }
@@ -780,7 +811,47 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
             .child(sparkline(&s.tools, index, color, cx));
         strip = strip.child(metric);
     }
+    // The four plots share a cursor. Expose one time axis to keyboard and
+    // assistive technology users, with all readings for the same instant.
+    let Some(last) = s.tools.samples.len().checked_sub(1) else {
+        return strip;
+    };
+    let current = s.tools.cursor.map_or(last, |(_, i)| i.min(last));
+    let sample = &s.tools.samples[current];
+    let [keys, bytes, ops, clients] = sample.values;
+    let mut reading = format!("{}, {keys} keys", sample.time.format("%H:%M:%S"));
+    if !stats.info.is_empty() {
+        reading.push_str(&format!(
+            ", {bytes} bytes, {ops} commands per second, {clients} clients"
+        ));
+    }
     strip
+        .key("activity-history")
+        .role("slider")
+        .label("Server activity history")
+        .description(
+            "Use the arrow keys to review samples. Leave the chart to resume live updates.",
+        )
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2., -2., ACCENT)
+        .range_value(current as f64, 0., last as f64)
+        .range_step(1.)
+        .a11y_value(reading)
+        .on_step(move |s: &mut State, delta, _| {
+            s.tools.cursor = Some((
+                HistorySource::Keyboard,
+                current.saturating_add_signed(delta as isize).min(last),
+            ))
+        })
+        .on_step_limit(move |s: &mut State, end, _| {
+            s.tools.cursor = Some((HistorySource::Keyboard, if end { last } else { 0 }))
+        })
+        .on_focus_change(|s: &mut State, focused, _| {
+            if !focused && matches!(s.tools.cursor, Some((HistorySource::Keyboard, _))) {
+                s.tools.clear_cursor()
+            }
+        })
 }
 
 fn info_rows<'a>(
@@ -873,13 +944,13 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         .gap(12.)
         .fill(PANEL)
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold("Overview", 15., FG))
+        .child(bold("Overview", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED));
     if !s.stats.version.is_empty() {
         header = header.child(label(format!("Redis {}", s.stats.version), 12., MUTED))
     }
     header = header.child(spacer());
-    if let Some((_, i)) = s.tools.hover
+    if let Some((_, i)) = s.tools.cursor
         && let Some(sample) = s.tools.samples.get(i)
     {
         let memory = if sample.memory.is_empty() {
@@ -953,7 +1024,7 @@ pub fn preview_metrics(s: &mut State, hover: bool) {
         s.tools.samples.back_mut().unwrap().time -= chrono::Duration::seconds((23 - i as i64) * 3);
     }
     if hover {
-        s.tools.hover = Some((1, 9))
+        s.tools.cursor = Some((HistorySource::Chart(1), 9))
     }
 }
 
@@ -1070,9 +1141,9 @@ mod tests {
             for (f, n) in [(0.01, 0), (0.5, 2), (0.99, 4)] {
                 rt.pointer_move(x + w * f, y + h / 2.);
                 rt.frame(0.016);
-                assert_eq!(rt.state.tools.hover, Some((id, n)));
+                assert_eq!(rt.state.tools.cursor, Some((HistorySource::Chart(id), n)));
                 assert!(rt.find("sample-time").is_some());
-                let i = rt.state.tools.hover.unwrap().1;
+                let i = rt.state.tools.cursor.unwrap().1;
                 assert_eq!(
                     rt.state.tools.samples[i].values,
                     [10 + i as u64, 100 + i as u64, i as u64, 1 + i as u64]
@@ -1081,7 +1152,7 @@ mod tests {
         }
         rt.pointer_move(10., 10.);
         rt.frame(0.016);
-        assert!(rt.state.tools.hover.is_none());
+        assert!(rt.state.tools.cursor.is_none());
         assert!(rt.find("sample-time").is_none());
         assert_eq!(nearest_sample(20., 100., 1), Some(0));
         assert_eq!(nearest_sample(20., 100., 0), None);

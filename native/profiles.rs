@@ -2,7 +2,10 @@ use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use redis::IntoConnectionInfo;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 use url::Url;
 
 const LOCAL: &str = "redis://127.0.0.1:6379/0";
@@ -28,22 +31,42 @@ pub struct Profiles {
     password_for: String,
     stored: Option<(Profile, credentials::Store)>,
     confirming: bool,
-    load_error: Option<String>,
+    file: Result<PathBuf, String>,
 }
 
 fn location() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("No home directory for saved connections")?;
-    let dir = if cfg!(target_os = "macos") {
-        "Library/Application Support/Redwood"
-    } else {
-        ".config/redwood"
-    };
-    Ok(PathBuf::from(home).join(dir).join("connections.json"))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    profile_path(home.as_deref(), config.as_deref())
 }
 
-fn read_profiles() -> Result<Vec<Profile>> {
-    let path = location()?;
-    match fs::read(&path) {
+fn profile_path(home: Option<&Path>, config: Option<&Path>) -> Result<PathBuf> {
+    let home = home.filter(|p| !p.as_os_str().is_empty());
+    let missing = "No home directory for saved connections";
+    if cfg!(target_os = "macos") {
+        return Ok(home
+            .context(missing)?
+            .join("Library/Application Support/Redwood/connections.json"));
+    }
+
+    // Keep an existing HOME file in use even when the session sets a custom
+    // XDG directory. Otherwise XDG is the destination for both reads and saves.
+    let default = home.map(|h| h.join(".config/redwood/connections.json"));
+    let Some(dir) = config.filter(|p| p.is_absolute()) else {
+        return default.context(missing);
+    };
+    if let Some(path) = default
+        && path
+            .try_exists()
+            .with_context(|| format!("Cannot check {}", path.display()))?
+    {
+        return Ok(path);
+    }
+    Ok(dir.join("redwood/connections.json"))
+}
+
+fn read_profiles(path: &Path) -> Result<Vec<Profile>> {
+    match fs::read(path) {
         Ok(data) => {
             let profiles: Vec<Profile> = serde_json::from_slice(&data)
                 .with_context(|| format!("Cannot read {}", path.display()))?;
@@ -67,8 +90,7 @@ fn read_profiles() -> Result<Vec<Profile>> {
     }
 }
 
-fn write_profiles(saved: &[Profile]) -> Result<()> {
-    let path = location()?;
+fn write_profiles(path: &Path, saved: &[Profile]) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     fs::write(&tmp, serde_json::to_vec_pretty(saved)?)?;
@@ -78,13 +100,21 @@ fn write_profiles(saved: &[Profile]) -> Result<()> {
 
 impl Default for Profiles {
     fn default() -> Self {
-        let (saved, load_error) = match read_profiles() {
-            Ok(profiles) => (profiles, None),
-            Err(e) => (Vec::new(), Some(e.to_string())),
+        Self::open(location())
+    }
+}
+
+impl Profiles {
+    fn open(path: Result<PathBuf>) -> Self {
+        // Keep the startup choice for the whole session, including the first
+        // save. A failed load must never turn into an empty, writable list.
+        let (saved, file) = match path.and_then(|p| Ok((read_profiles(&p)?, p))) {
+            Ok((profiles, path)) => (profiles, Ok(path)),
+            Err(e) => (Vec::new(), Err(e.to_string())),
         };
         Self {
             saved,
-            load_error,
+            file,
             selected: None,
             name: TextEdit::new("Local Redis"),
             endpoint: TextEdit::new(LOCAL),
@@ -286,9 +316,10 @@ impl Profiles {
     }
 
     fn persist(&mut self, remove: bool) -> Result<()> {
-        if let Some(err) = &self.load_error {
-            bail!("{err}. Fix the connections file before saving.")
-        }
+        let path = match &self.file {
+            Ok(path) => path.clone(),
+            Err(err) => bail!("{err}. Fix the connections file before saving."),
+        };
         let mut next = self.saved.clone();
         let index = self.selected.unwrap_or(next.len());
         let previous = next.get(index).cloned();
@@ -322,7 +353,7 @@ impl Profiles {
                 next[index] = entry
             }
         }
-        write_profiles(&next).context("Could not save connections")?;
+        write_profiles(&path, &next).context("Could not save connections")?;
         let cleanup = if let Some(old) = previous
             && (remove
                 || old.name != next[index].name
@@ -354,7 +385,7 @@ pub fn store_from_stdin() -> Result<()> {
     let name = std::env::args()
         .nth(2)
         .context("Supply a saved profile name")?;
-    let profile = read_profiles()?
+    let profile = read_profiles(&location()?)?
         .into_iter()
         .find(|p| p.name == name)
         .context("Unknown saved connection")?;
@@ -453,6 +484,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         |s| &mut s.profiles.endpoint,
     )
     .label("Redis URL")
+    .required(true)
     .font(tok::TextStyle::new(13., 430.).mono())
     .on_input_paste(|s: &mut State, data, _| {
         if !data.text().contains("://") {
@@ -616,7 +648,7 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
         .px(20.)
         .items_center()
         .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold(title, 16., FG));
+        .child(bold(title, 16., FG).role("heading").level(1));
     if !s.url.is_empty() {
         header = header.child(spacer()).child(
             button("Done", |_| {})
@@ -662,8 +694,8 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
             readonly,
             "Block edits and restrict console commands for this connection.",
         ));
-    if let Some(err) = &p.load_error {
-        form = form.child(label(err, 12., RED).w_full().wrap());
+    if let Err(err) = &p.file {
+        form = form.child(label(err, 12., RED).role("alert").w_full().wrap());
     }
     let footer = col()
         .w_full()
@@ -694,6 +726,99 @@ pub fn view(s: &State, _: &mut Cx<State>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn saved_connections_use_the_platform_config_directory() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let home = home.path();
+        let custom = home.join("custom");
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                profile_path(Some(home), Some(&custom))?,
+                home.join("Library/Application Support/Redwood/connections.json")
+            );
+        } else {
+            assert_eq!(
+                profile_path(None, Some(&custom))?,
+                custom.join("redwood/connections.json")
+            );
+            for config in [None, Some(Path::new("")), Some(Path::new("relative"))] {
+                assert_eq!(
+                    profile_path(Some(home), config)?,
+                    home.join(".config/redwood/connections.json")
+                );
+            }
+        }
+        assert!(profile_path(None, None).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn existing_home_file_wins_and_saves_stay_in_the_file_opened_at_startup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let config = home.join("custom config");
+        let default = home.join(".config/redwood/connections.json");
+        let xdg = config.join("redwood/connections.json");
+        let open = || Profiles::open(profile_path(Some(home), Some(&config)));
+
+        // Neither exists. A first save goes to XDG.
+        let mut profiles = open();
+        assert!(profiles.saved.is_empty());
+        profiles.name.replace_text("Custom");
+        profiles.persist(false)?;
+        assert!(!default.exists());
+        assert_eq!(read_profiles(&xdg)?[0].name, "Custom");
+
+        // Only XDG exists at startup. A HOME file appearing later must not
+        // redirect the open session's edits.
+        let mut profiles = open();
+        assert_eq!(profiles.saved[0].name, "Custom");
+        fs::create_dir_all(default.parent().unwrap())?;
+        let original = r#"[{"name":"Home","url":"redis://localhost/0"}]"#;
+        fs::write(&default, original)?;
+        profiles.select(0);
+        profiles.read_only = true;
+        profiles.persist(false)?;
+        assert!(read_profiles(&xdg)?[0].read_only);
+        assert_eq!(fs::read_to_string(&default)?, original);
+
+        // Both exist on restart. Only HOME is read and written.
+        let untouched = fs::read(&xdg)?;
+        let mut profiles = open();
+        assert_eq!(profiles.saved[0].name, "Home");
+        profiles.select(0);
+        profiles.read_only = true;
+        profiles.persist(false)?;
+        assert!(read_profiles(&default)?[0].read_only);
+        assert_eq!(fs::read(&xdg)?, untouched);
+
+        fs::write(&default, "[]")?;
+        assert!(open().saved.is_empty());
+        fs::write(&default, "invalid")?;
+        assert!(open().persist(false).is_err());
+        assert_eq!(fs::read_to_string(&default)?, "invalid");
+        assert_eq!(fs::read(&xdg)?, untouched);
+        Ok(())
+    }
+
+    #[test]
+    fn home_profiles_stay_in_place_when_xdg_is_enabled() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let config = home.join("xdg");
+        let default = profile_path(Some(home), None)?;
+        Profiles::open(Ok(default.clone())).persist(false)?;
+        assert!(default.is_file());
+        let mut profiles = Profiles::open(profile_path(Some(home), Some(&config)));
+        profiles.select(0);
+        profiles.read_only = true;
+        profiles.persist(false)?;
+        assert!(read_profiles(&default)?[0].read_only);
+        assert!(!config.exists());
+        Ok(())
+    }
+
     #[test]
     fn credentials_are_removed_and_round_trip() {
         let (endpoint, password) =

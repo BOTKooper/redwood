@@ -9,7 +9,7 @@ name = "redwood"
 path = "native/main.rs"
 
 [dependencies]
-rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
+rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
 redis = { version = "0.32", features = ["tls-native-tls"] }
 anyhow = "1"
 serde_json = "1"
@@ -24,11 +24,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [profile.dev]
 debug = 0
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "6336681860a202ef8e61db622e7651e62c1208c2" }
+wgpu = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"

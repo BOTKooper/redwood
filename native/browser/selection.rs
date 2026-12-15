@@ -117,7 +117,12 @@ fn click(s: &mut State, key: &str, source: Source, tx: &mut rune::Tx) {
         return;
     }
     s.page = Page::Browser;
-    tx.blur();
+    if !tx
+        .focused()
+        .is_some_and(|id| id.starts_with("k:") || id.starts_with("table:"))
+    {
+        tx.blur();
+    }
     if s.show_detail
         && s.browser.selection.names.is_empty()
         && (mods.shift || mods.cmd)
@@ -174,7 +179,9 @@ pub(super) fn folder(s: &mut State, prefix: &str, tx: &mut rune::Tx) {
     sel.current = None;
     sel.anchor = None;
     sel.source = Source::Tree;
-    tx.blur();
+    if !tx.focused().is_some_and(|id| id.starts_with("g:")) {
+        tx.blur();
+    }
     s.close_inspector();
     s.page = Page::Browser;
 }
@@ -245,7 +252,13 @@ fn execute(s: &mut State) {
 pub(super) fn header(s: &State) -> Option<El> {
     let sel = &s.browser.selection;
     let n = sel.names.len();
-    let base = row().h(47.).w_full().px(14.).items_center().gap(7.);
+    let base = row()
+        .key("selection-header")
+        .h(47.)
+        .w_full()
+        .px(14.)
+        .items_center()
+        .gap(7.);
     if let Some(progress) = &s.batch {
         return Some(
             base.child(label(progress.description(), 13., FG))
@@ -259,8 +272,15 @@ pub(super) fn header(s: &State) -> Option<El> {
     }
     if let Some(msg) = &sel.message {
         return Some(
-            base.child(label(msg, 12., FG).help(msg).grow(1.).min_w(0.).truncate())
-                .child(button("Dismiss", |s| s.browser.selection.message = None)),
+            base.child(
+                label(msg, 12., FG)
+                    .role("status")
+                    .help(msg)
+                    .grow(1.)
+                    .min_w(0.)
+                    .truncate(),
+            )
+            .child(button("Dismiss", |s| s.browser.selection.message = None)),
         );
     }
     if n == 0 {
@@ -273,7 +293,7 @@ pub(super) fn header(s: &State) -> Option<El> {
             .child(spacer());
         let title = match action {
             Action::Delete => {
-                confirm = confirm.child(label("Permanent deletion", 12., RED));
+                confirm = confirm.child(label("Permanent deletion", 12., RED).role("alert"));
                 "Delete keys"
             }
             Action::Expire(-1) => "Remove expiry",
@@ -303,7 +323,7 @@ pub(super) fn header(s: &State) -> Option<El> {
         );
     }
     let mut bar = base
-        .child(bold(format!("{n} selected"), 12.5, ACCENT))
+        .child(bold(format!("{n} selected"), 12.5, ACCENT).role("status"))
         .child(button("Clear", |s| s.browser.clear_selection()).key("clear-selection"))
         .child(spacer());
     if n == 1 {
@@ -324,6 +344,51 @@ pub(super) fn header(s: &State) -> Option<El> {
     }
     Some(bar)
 }
+// Shift extends from the row with keyboard focus, which can differ from the
+// last clicked row. Plain arrows stay with Rune's virtual list navigation.
+pub(super) fn row_key(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    let Some(id) = tx.focused() else {
+        return false;
+    };
+    let (source, key, prefix) = if let Some(key) = id.strip_prefix("table:") {
+        (Source::Table, key, "table:")
+    } else if let Some(key) = id.strip_prefix("k:") {
+        (Source::Tree, key, "k:")
+    } else {
+        return false;
+    };
+    if source == Source::Table && matches!(e.key, rune::Key::Enter) && !e.mods.shift && !e.mods.cmd
+    {
+        s.inspect(key.to_owned());
+        return true;
+    }
+    if !e.mods.shift || !matches!(e.key, rune::Key::Down | rune::Key::Up) {
+        return false;
+    }
+    if s.batch.is_some() || s.selecting || !s.can_leave() {
+        return true;
+    }
+    let rows = s.browser.visible(source);
+    let Some(index) = rows.iter().position(|k| *k == key) else {
+        return false;
+    };
+    let next = if matches!(e.key, rune::Key::Up) {
+        index.saturating_sub(1)
+    } else {
+        (index + 1).min(rows.len() - 1)
+    };
+    let target = rows[next].to_owned();
+    if s.browser.selection.current.as_deref() != Some(key) || s.browser.selection.source != source {
+        s.browser.pick(key, source, Default::default());
+    }
+    s.close_inspector();
+    s.browser.pick(&target, source, e.mods);
+    let row = format!("{prefix}{target}");
+    tx.focus(&row, true);
+    tx.scroll_into_view(row);
+    true
+}
+
 pub fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.page != Page::Browser || s.batch.is_some() {
         return false;
@@ -332,8 +397,19 @@ pub fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
         s.browser.selection.review = None;
         return true;
     }
-    if tx.focused().is_some() {
-        return false;
+    if let Some(id) = tx.focused() {
+        // Leave arrow navigation and activation to the focused row.
+        if !(id.starts_with("k:") || id.starts_with("table:"))
+            || !matches!(
+                e.key,
+                rune::Key::Command('a' | 'c')
+                    | rune::Key::Escape
+                    | rune::Key::Backspace
+                    | rune::Key::Delete
+            )
+        {
+            return false;
+        }
     }
     if s.show_detail
         && e.mods.shift
