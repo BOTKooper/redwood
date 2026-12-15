@@ -83,7 +83,9 @@ For development, use `cargo run`. The app talks directly to Redis. It needs no w
 
 ## Connect
 
-Paste a URL such as `redis://localhost:6379/0` or `rediss://alice@cache.example.org:6380/1`. The last number selects the database. Use **Save** to keep a profile and **Connect** to open it. Saved profiles live in `~/Library/Application Support/Redwood/connections.json` on macOS and `$XDG_CONFIG_HOME/redwood/connections.json` (default `~/.config/redwood/connections.json`) on Linux. If the XDG file is missing, Redwood loads existing profiles from `~/.config/redwood/connections.json`. Your next save writes the full list to the XDG location and leaves the original in place. TLS uses system trust.
+Paste a URL such as `redis://localhost:6379/0` or `rediss://alice@cache.example.org:6380/1`. The last number selects the database. Use **Save** to keep a profile and **Connect** to open it. TLS uses system trust.
+
+Redwood chooses one profile file at startup and uses it for both reads and writes. On Linux, an existing `$HOME/.config/redwood/connections.json` always wins, even if an XDG file also exists. Otherwise Redwood uses `$XDG_CONFIG_HOME/redwood/connections.json` when `XDG_CONFIG_HOME` is an absolute path. With no valid XDG setting, the first save creates the file under `$HOME/.config`. Redwood never merges or moves the files. On macOS, profiles stay in `~/Library/Application Support/Redwood/connections.json`.
 
 Redwood remembers passwords on **Save** or after a successful connection. Leave the password field empty to use the saved credential, type a replacement to update it, or use **Forget** to remove it. Passwords are scoped to the profile name, Redis endpoint, ACL user, TLS mode and SSH host. Changing the database on the same server keeps the password.
 
