@@ -3,7 +3,7 @@ use super::*;
 use rune::{Key as InputKey, Shape, Tx, canvas};
 use std::collections::VecDeque;
 use std::time::Duration;
-use std::time::Instant;
+use web_time::Instant;
 
 const RUNNING_DELAY: Duration = Duration::from_millis(150);
 
@@ -174,7 +174,7 @@ impl Tools {
         });
     }
 
-    // Keep the entire row out of the transcript until it has a reply or
+    // Keep the entire row out of both transcripts until it has a reply or
     // crosses the threshold. This also avoids evicting a history row early.
     fn publish_pending(&mut self) -> bool {
         let Some(entry) = self.pending_entry.take() else {
@@ -200,9 +200,16 @@ impl Tools {
     }
 }
 
+fn focus_command(tx: &mut Tx) {
+    // On touch, only a deliberate tap in the prompt should open the keyboard.
+    if !compact() {
+        tx.focus("command", false);
+    }
+}
+
 fn run(s: &mut State, tx: &mut Tx) {
     let line = s.tools.command.text.trim().to_owned();
-    tx.focus("command", false);
+    focus_command(tx);
     if s.busy || line.is_empty() {
         return;
     }
@@ -225,7 +232,7 @@ fn confirm(s: &mut State, tx: &mut Tx) {
 }
 
 fn execute(s: &mut State, tx: &mut Tx, line: String) {
-    tx.focus("command", false);
+    focus_command(tx);
     s.tools.record(&line);
     tx.scroll_to_bottom_instant("transcript");
     s.send(Request::Console(line));
@@ -389,7 +396,7 @@ fn reuse(text: &str) -> El {
     let command = text.to_owned();
     action("Reuse", move |s, tx| {
         s.tools.set_command(&command);
-        tx.focus("command", false);
+        focus_command(tx);
     })
     .help("Load the command for editing without running it")
 }
@@ -419,7 +426,7 @@ fn entry_view(i: usize, entry: &Entry) -> El {
             .child(
                 action("Copy command", move |s, tx| {
                     if let Some(item) = s.tools.log.get(i).filter(|e| !e.hidden) {
-                        tx.copy(&item.command);
+                        copy_text(tx, &item.command);
                     }
                 })
                 .label(format!("Copy command {}", i + 1)),
@@ -430,7 +437,7 @@ fn entry_view(i: usize, entry: &Entry) -> El {
             .child(
                 action("Copy reply", move |s, tx| {
                     if let Some(reply) = s.tools.log.get(i).and_then(|item| item.reply.as_ref()) {
-                        tx.copy(reply);
+                        copy_text(tx, reply);
                     }
                 })
                 .key(format!("copy-reply-{i}"))
@@ -509,7 +516,7 @@ fn command_help(s: &State) -> El {
             for syntax in suggestions.take(3) {
                 hints = hints.child(action(verb(syntax), move |s, tx| {
                     s.tools.set_command(&format!("{} ", verb(syntax)));
-                    tx.focus("command", false);
+                    focus_command(tx);
                 }));
             }
             hints = hints
@@ -543,7 +550,7 @@ fn starters() -> El {
         list = list.child(
             interactive(
                 row()
-                    .h(31.)
+                    .h(if compact() { 44. } else { 31. })
                     .items_center()
                     .w_full()
                     .px(8.)
@@ -551,16 +558,86 @@ fn starters() -> El {
                     .radius(4.)
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         s.tools.set_command(cmd);
-                        tx.focus("command", false);
+                        focus_command(tx);
                     }),
             )
-            .child(mono(cmd, 13., ACCENT).w(176.))
-            .child(label(description, 12.5, MUTED)),
+            .child(mono(cmd, 13., ACCENT).w(if compact() { 130. } else { 176. }))
+            .child(label(description, 12.5, MUTED).min_w(0.).grow(1.).wrap()),
         );
     }
     list
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn sync_prompt(s: &State, cx: &Cx<State>) {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name=redwoodPrompt)]
+        fn prompt(rect: &[f32], text: &str, blocked: bool);
+    }
+    if compact()
+        && s.page == Page::Console
+        && !s.mobile_picker
+        && !s.url.is_empty()
+        && let Some(rect) = cx.window_layout("mobile-prompt")
+    {
+        if mobile::prompt_pending() {
+            return;
+        }
+        prompt(
+            &rect,
+            &s.tools.command.text,
+            s.busy || s.tools.confirm.is_some(),
+        );
+    } else {
+        prompt(&[], "", true);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn mobile_action(s: &mut State, op: &str, n: usize, value: &str, tx: &mut Tx) {
+    if op == "input" || op == "submit" || op == "shortcut" {
+        if s.tools.command.text != value {
+            s.tools.set_command(value);
+        }
+        match op {
+            "submit" if s.tools.confirm.is_none() => run(s, tx),
+            "shortcut" => match n {
+                1 | 2 => {
+                    s.tools.recall(n == 1);
+                }
+                3 => {
+                    if let Some(hint) = key_hint(s) {
+                        s.tools.set_command(&hint)
+                    } else {
+                        s.tools.complete();
+                    }
+                }
+                4 => s.tools.cancel_confirmation(),
+                _ => {}
+            },
+            _ => {}
+        }
+        return;
+    }
+    let Some(entry) = s.tools.log.get(n) else {
+        return;
+    };
+    match op {
+        "reuse" if !entry.hidden => {
+            let cmd = entry.command.clone();
+            s.tools.set_command(&cmd);
+            focus_command(tx);
+        }
+        "command" if !entry.hidden => copy_text(tx, &entry.command),
+        "reply" => {
+            if let Some(reply) = &entry.reply {
+                copy_text(tx, reply)
+            }
+        }
+        _ => {}
+    }
+}
 pub fn console(s: &State, _: &mut Cx<State>) -> El {
     let t = &s.tools;
     let mut header = row()
@@ -573,8 +650,10 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
         .border_sides([0., 0., 1., 0.], LINE)
         .child(bold("Console", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED))
-        .child(spacer())
-        .child(label("Each command uses a new connection", 12., MUTED));
+        .child(spacer());
+    if !compact() {
+        header = header.child(label("Each command uses a new connection", 12., MUTED));
+    }
     if !t.log.is_empty() {
         header = header.child(
             action("Clear history", |s, _| {
@@ -607,6 +686,29 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
             (entry.started, entry.reply.is_some()),
             || entry_view(i, entry),
         ));
+    }
+    #[cfg(target_arch = "wasm32")]
+    if compact() && !t.log.is_empty() {
+        let last = t.log.back().unwrap();
+        transcript = mobile::cached(
+            "console",
+            format!("{}:{}", s.server_id, s.db),
+            format!("{:?}:{}", last.started, last.reply.is_some()),
+            || {
+                t.log
+                    .iter()
+                    .map(|e| {
+                        (
+                            &e.command,
+                            e.hidden,
+                            e.reply.as_deref().map(preview),
+                            e.error,
+                            e.elapsed_ms,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            },
+        );
     }
     let prompt = input("command", &t.command, "Enter a Redis command", |s| {
         &mut s.tools.command
@@ -668,7 +770,9 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
     }
     let inactive = s.busy || t.command.text.trim().is_empty() || t.confirm.is_some();
     footer = footer
-        .child(
+        .child(if compact() {
+            el().key("mobile-prompt").w_full().h(42.)
+        } else {
             row()
                 .w_full()
                 .gap(10.)
@@ -680,9 +784,13 @@ pub fn console(s: &State, _: &mut Cx<State>) -> El {
                         .on_press(run)
                         .disabled(inactive)
                         .opacity(if inactive { 0.5 } else { 1. }),
-                ),
-        )
-        .child(command_help(s));
+                )
+        })
+        .child(if compact() && t.command.text.is_empty() {
+            el().h(24.)
+        } else {
+            command_help(s)
+        });
     col()
         .w_full()
         .h_full()
@@ -770,6 +878,7 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
 
 fn metrics(s: &State, cx: &Cx<State>) -> El {
     let stats = &s.stats;
+    let mut rows = col().w_full();
     let mut strip = row().w_full().border_sides([0., 0., 1., 0.], LINE);
     for (index, (name, value, color)) in [
         ("Keys", stats.size.to_string(), ACCENT),
@@ -810,7 +919,12 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
             .child(mono(value, 18., ink).truncate())
             .child(sparkline(&s.tools, index, color, cx));
         strip = strip.child(metric);
+        if compact() && index == 1 {
+            rows = rows.child(strip);
+            strip = row().w_full().border_sides([0., 0., 1., 0.], LINE);
+        }
     }
+    let strip = if compact() { rows.child(strip) } else { strip };
     // The four plots share a cursor. Expose one time axis to keyboard and
     // assistive technology users, with all readings for the same instant.
     let Some(last) = s.tools.samples.len().checked_sub(1) else {
@@ -875,6 +989,42 @@ fn info_rows<'a>(
     })
 }
 
+// Keep touch scrolling on the browser compositor. Rune still owns the
+// surrounding controls and measures the available space after each resize.
+#[cfg(target_arch = "wasm32")]
+pub fn sync_info(s: &State, cx: &Cx<State>) {
+    #[wasm_bindgen::prelude::wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name=redwoodInfo)]
+        fn render(x: f32, y: f32, w: f32, h: f32, scope: &str, rows: &str);
+    }
+    if s.page == Page::Overview
+        && !(compact() && s.mobile_picker)
+        && !s.url.is_empty()
+        && !s.stats.info.is_empty()
+        && let Some([x, y, w, h]) = cx.window_layout("server-info")
+    {
+        let q = s.tools.filter.text.trim().to_lowercase();
+        let rows: Vec<_> = info_rows(&s.stats.info, &q).collect();
+        render(
+            x,
+            y,
+            w,
+            h,
+            &format!("{}:{}:{q}", s.server_id, s.db),
+            &serde_json::to_string(&rows).unwrap(),
+        );
+    } else {
+        render(0., 0., 0., 0., "", "");
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn info_table(_: &State) -> El {
+    col().key("server-info").grow(1.).min_h(0.).w_full()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn info_table(s: &State) -> El {
     let query = s.tools.filter.text.trim().to_lowercase();
     let mut list = col()
@@ -946,14 +1096,14 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         .border_sides([0., 0., 1., 0.], LINE)
         .child(bold("Overview", 15., FG).role("heading").level(1))
         .child(mono(format!("db{}", s.db), 12., MUTED));
-    if !s.stats.version.is_empty() {
+    if !s.stats.version.is_empty() && !compact() {
         header = header.child(label(format!("Redis {}", s.stats.version), 12., MUTED))
     }
     header = header.child(spacer());
     if let Some((_, i)) = s.tools.cursor
         && let Some(sample) = s.tools.samples.get(i)
     {
-        let memory = if sample.memory.is_empty() {
+        let memory = if compact() || sample.memory.is_empty() {
             String::new()
         } else {
             format!("   ·   {} bytes", sample.values[1])
@@ -969,7 +1119,15 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         header = header
             .child(el().size(6., 6.).radius(3.).fill(GREEN))
-            .child(label("Updates every 3 seconds", 12., MUTED));
+            .child(label(
+                if compact() {
+                    "Live · 3s"
+                } else {
+                    "Updates every 3 seconds"
+                },
+                12.,
+                MUTED,
+            ));
     }
     let body = col()
         .w_full()
@@ -992,9 +1150,15 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
             .gap(12.)
             .fill(PANEL)
             .child(bold("Server info", 13., FG))
-            .child(spacer())
-            .child(col().w(220.).child(filter))
-            .child(action("Copy INFO", |s, tx| tx.copy(&s.stats.info))),
+            .child(if compact() {
+                col().w(0.).grow(1.).child(filter)
+            } else {
+                row()
+                    .grow(1.)
+                    .child(spacer())
+                    .child(col().w(220.).child(filter))
+            })
+            .child(action("Copy INFO", |s, tx| copy_text(tx, &s.stats.info))),
     )
     .child(info_table(s))
 }

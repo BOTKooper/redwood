@@ -33,6 +33,41 @@ The archive includes a launcher and icon. For the launcher, make sure `~/.local/
 
 On Wayland, Redwood keeps server-side decorations when the compositor provides them. Otherwise it draws window controls in the toolbar using the desktop button layout. To override the automatic choice, launch with `RUNE_LINUX_FRAME=1` for integrated controls or `RUNE_LINUX_FRAME=0` for the native or toolkit frame.
 
+## Experimental browser mode
+
+This branch builds one executable with two launch modes. Run the following from the project directory with Rust, Python 3 and the platform build tools installed. The build script installs the matching wasm-bindgen CLI under the Cargo target directory if needed.
+
+```sh
+rustup target add wasm32-unknown-unknown
+scripts/build-web.sh
+```
+
+- `target/dual/release/redwood` opens the desktop app. It has no web listener.
+- `target/dual/release/redwood --serve` runs the server on `127.0.0.1:8080` without opening a window. Open http://127.0.0.1:8080/ and stop the process with Ctrl+C.
+
+For temporary remote access, run `target/dual/release/redwood --serve "$(tailscale ip -4):8080"` on the host and open the printed URL. The server checks the peer's Tailscale user against the host's owner on each request. Use a user-owned device with the Tailscale CLI installed. The HTTP connection travels inside Tailscale. No proxy or public listener is needed.
+
+Server mode skips the desktop credential store. By default it loads the desktop profile list at startup. On Linux an existing `~/.config/redwood/connections.json` takes precedence over a custom `XDG_CONFIG_HOME`, just as on desktop. To supply a separate list of connections and password files, point `REDWOOD_SERVER_PROFILES` at a JSON file like this one.
+
+```json
+[
+  {"name":"Local","url":"redis://127.0.0.1:6379/0","read_only":true},
+  {"name":"Test","url":"redis://127.0.0.1:7000/0","password_file":"/run/secrets/test-redis"}
+]
+```
+
+Restrict password files to the server user. Redwood reads them when connecting and strips trailing line endings. Restart to reload profile definitions. Each browser tab has its own sessions and drafts. Reloading discards unsaved edits.
+
+This is a single-user experiment. Local processes on the server can reach a loopback listener. Anyone granted access can use all configured profiles, including console commands and writes on writable profiles. Use Redis ACLs for enforcement.
+
+The browser runs the same Rune views compiled to WebAssembly. A WebSocket per connection sends Redis operations to the existing native worker. The server resolves profile handles, reads credentials and owns Redis sockets and SSH tunnels. Export downloads a file through the browser. Large values travel in full as JSON messages, and formatting runs on the browser thread.
+
+The web assets are embedded at build time. The dual build lives under `target/dual` so regular desktop builds leave it intact. To package it locally, run `CARGO_TARGET_DIR=target/dual scripts/linux.sh` on Linux or `CARGO_TARGET_DIR=target/dual scripts/bundle.sh release` on macOS. Published packages remain desktop-only. To check a built executable with Node.js, run `REDWOOD_TEST_BINARY=target/dual/release/redwood node --test tests/*.test.mjs`.
+
+Below 800 CSS pixels, the web client shows one pane at a time. Tap the connection name to switch servers or databases. The key tree, collection rows and console history use browser scrolling at this width. Server info uses a native HTML table at every browser width. The key tree mounts only a window of rows around the viewport.
+
+The mobile large-value viewer uses browser scrolling for documents up to 2 MiB. It limits JSON coloring to 262,144 UTF-16 code units to keep the number of elements manageable. Documents over 2 MiB use Rune’s virtualized viewer. Editing stays in Rune.
+
 ## Install on Apple Silicon
 
 Download the DMG from [GitHub Releases](https://github.com/BOTKooper/redwood/releases/latest), open it and drag Redwood to Applications. Builds are ad hoc signed and not notarized. macOS may require approval in System Settings → Privacy & Security after the first launch attempt.
@@ -110,6 +145,7 @@ For Redis Cluster, connect to a seed on db0. The client uses INFO and CLUSTER SL
 - Strings, hashes, sets, sorted sets, lists and streams have native views. Formatting JSON edits a draft. Saving a string keeps its TTL. Rename refuses to overwrite a destination. Key deletion and entry removal require confirmation. When editing an existing string, hash field, list entry or sorted-set score, Redwood checks that the original value still matches before applying the edit.
 - The editor represents binary data as `hex:00ff`. Prefix literal values starting with `hex:` or `text:` with `text:`. Redwood fetches the complete string into memory. Above 32 KiB, scroll through the document, search, jump to a byte offset or choose **Edit** for a full draft. Formatting is a preview until you edit and save. Saving from the formatted view writes the formatted JSON. **Export** writes the original string bytes, excluding unsaved edits. Very large documents, especially binary values and formatted JSON, can use several times their Redis size in memory.
 - The console supports Tab completion for commands and loaded keys. Quote arguments containing spaces. Recognized destructive commands ask for confirmation. Other commands, including scripts, execute on Return. Each command gets a fresh connection to the selected database, so transactions and subscriptions do not span commands. History is held in memory. Long replies have a shortened preview and Copy takes up to 256 KiB.
+- In **Overview**, drag across Server info cells and copy to paste tab-separated rows into a spreadsheet. **Copy INFO** copies the full raw response, even when the table is filtered.
 - Overview samples server metrics every three seconds while visible. Hover over any chart to inspect all four readings at that local time. Move away to resume live values. TTL countdowns are local estimates. Reload to see changes made by another client.
 
 ## Keyboard and accessibility

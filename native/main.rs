@@ -1,17 +1,29 @@
 #![forbid(unsafe_code)]
 #[cfg(all(test, debug_assertions))]
 mod accessibility;
+#[cfg(not(target_arch = "wasm32"))]
 mod backend;
 mod browser;
 mod bulk;
+#[cfg(not(target_arch = "wasm32"))]
 mod credentials;
 mod inspector;
+#[cfg(target_arch = "wasm32")]
+mod mobile;
+#[cfg(not(target_arch = "wasm32"))]
 mod profiles;
+mod protocol;
 mod session;
 mod tools;
+#[cfg(not(target_arch = "wasm32"))]
 mod tunnel;
 mod ui;
-use backend::*;
+#[cfg(not(target_arch = "wasm32"))]
+use backend::Backend;
+use protocol::*;
+#[cfg(target_arch = "wasm32")]
+#[path = "web_profiles.rs"]
+mod profiles;
 use rune::{AppSpec, Color, Cx, El, ScrollSpec, TextEdit, col, el, row, text, text_input, tok};
 use ui::*;
 
@@ -29,6 +41,7 @@ struct State {
     profiles: profiles::Profiles,
     sidebar_width: f32,
     servers_hidden: bool,
+    mobile_picker: bool,
     current: Session,
     parked: Vec<Session>,
     opening: Option<session::Worker>,
@@ -69,7 +82,7 @@ struct Session {
     all_dbs: bool,
     navigation: Option<session::Navigation>,
     loading_key: Option<String>,
-    started: Option<std::time::Instant>,
+    started: Option<web_time::Instant>,
     slow: bool,
     selecting: bool,
     ignore_detail: bool,
@@ -84,6 +97,7 @@ struct Session {
     recent: Vec<String>,
 }
 impl State {
+    #[cfg(not(target_arch = "wasm32"))]
     fn shutdown(&mut self, _: &mut rune::Tx) {
         if let Some(batch) = &self.batch {
             batch.cancel()
@@ -127,6 +141,7 @@ impl State {
             self.show_detail = true;
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn edit_active(&mut self) {
         if self.busy {
             return;
@@ -150,6 +165,7 @@ impl State {
             self.navigate(self.previous_page(), tx)
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn profile(&mut self, index: Option<usize>) {
         if self.busy {
             return;
@@ -180,7 +196,7 @@ impl State {
             tx.blur();
         }
         self.page = page;
-        if page == Page::Console {
+        if page == Page::Console && !compact() {
             tx.focus("command", false);
         }
         if page == Page::Overview {
@@ -192,7 +208,7 @@ fn nav(icon: &'static rune::Icon, title: &str, active: bool) -> El {
     interactive(
         row()
             .label(title)
-            .h(27.)
+            .h(if compact() { 42. } else { 27. })
             .w_full()
             .gap(8.)
             .px(9.)
@@ -235,7 +251,7 @@ fn databases(s: &State) -> El {
         .no_focus_follows()
         .w_full()
         .px(7.)
-        .h(27. * indexes.len().min(6) as f32)
+        .h((if compact() { 42. } else { 27. }) * indexes.len().min(6) as f32)
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
@@ -253,7 +269,10 @@ fn databases(s: &State) -> El {
                     12.,
                     if selected { FG } else { MUTED },
                 ))
-                .on_press(move |s: &mut State| s.choose_db(db)),
+                .on_press(move |s: &mut State| {
+                    s.mobile_picker = false;
+                    s.choose_db(db)
+                }),
         )
     }
     col()
@@ -356,6 +375,7 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
     {
         name = name.child(label("Opening…", 11., ACCENT));
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let edit = p.clone();
     let mut line = interactive(
         row()
@@ -383,10 +403,11 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
             ))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 tx.blur();
+                s.mobile_picker = false;
                 s.open_server(target.clone())
             })
             .w_full()
-            .h(30.)
+            .h(if compact() { 46. } else { 30. })
             .items_center()
             .gap(2.)
             .radius(5.)
@@ -399,31 +420,34 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
             }),
     )
     .hover(Color::WHITE.alpha(if active { 0.04 } else { 0.055 }))
-    .child(name)
-    .child(
-        icon_button_without_hint(
-            &PENCIL,
-            &format!("Connection settings for {}", p.name),
-            move |s| {
-                if s.busy {
-                    return;
-                }
-                if active {
-                    s.edit_active()
-                } else if s.profiles.saved.get(index) == Some(&edit) {
-                    s.profile(Some(index))
-                } else {
-                    s.profile(None);
-                    s.profiles.load(&edit, None)
-                }
-            },
-        )
-        .key(if active {
-            "edit-active".to_string()
-        } else {
-            format!("edit-profile-{index}")
-        }),
-    );
+    .child(name);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        line = line.child(
+            icon_button_without_hint(
+                &PENCIL,
+                &format!("Connection settings for {}", p.name),
+                move |s| {
+                    if s.busy {
+                        return;
+                    }
+                    if active {
+                        s.edit_active()
+                    } else if s.profiles.saved.get(index) == Some(&edit) {
+                        s.profile(Some(index))
+                    } else {
+                        s.profile(None);
+                        s.profiles.load(&edit, None)
+                    }
+                },
+            )
+            .key(if active {
+                "edit-active".to_string()
+            } else {
+                format!("edit-profile-{index}")
+            }),
+        );
+    }
     if active {
         line = line.child(
             icon_button_without_hint(
@@ -448,7 +472,7 @@ fn connections(s: &State) -> El {
     let connected = !s.url.is_empty();
     let mut rail = col().key("connections").w_full().grow(1.).min_h(0.);
     let mut header = row().w_full().h(38.).px(8.).items_center().gap(5.);
-    if connected {
+    if connected && !compact() {
         header = header.child(
             icon_btn(
                 &MENU,
@@ -462,18 +486,24 @@ fn connections(s: &State) -> El {
             .key("toggle-connection"),
         )
     }
-    if connected && s.servers_hidden {
+    if connected && s.servers_hidden && !compact() {
         header = header
             .child(glyph(&SERVER, GREEN))
-            .child(bold(&s.name, 13., FG).truncate_middle().grow(1.).min_w(0.))
-            .child(
-                icon_button_without_hint(&PENCIL, "Connection settings", State::edit_active)
-                    .key("edit-active"),
-            )
-            .child(
-                icon_button_without_hint(&UNPLUG, "Disconnect", State::disconnect)
-                    .key("disconnect"),
+            .child(bold(&s.name, 13., FG).truncate_middle().grow(1.).min_w(0.));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            header = header.child(
+                icon_button_without_hint(
+                    &PENCIL,
+                    &format!("Connection settings for {}", s.name),
+                    State::edit_active,
+                )
+                .key("edit-active"),
             );
+        }
+        header = header.child(
+            icon_button_without_hint(&UNPLUG, "Disconnect", State::disconnect).key("disconnect"),
+        );
     } else {
         header = header
             .child(bold("Connections", 12., MUTED))
@@ -482,15 +512,18 @@ fn connections(s: &State) -> El {
         if count > 0 {
             header = header.child(label(format!("{count} open"), 11.5, MUTED))
         }
-        header = header.child(
-            icon_btn(&ADD, &shortcut_hint("New connection", 'N'), |s| {
-                s.profile(None)
-            })
-            .key("new-connection"),
-        )
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            header = header.child(
+                icon_btn(&ADD, &shortcut_hint("New connection", 'N'), |s| {
+                    s.profile(None)
+                })
+                .key("new-connection"),
+            );
+        }
     }
     rail = rail.child(header);
-    if !connected || !s.servers_hidden {
+    if !connected || !s.servers_hidden || compact() {
         let mut rows: Vec<_> = s.profiles.saved.iter().collect();
         for p in std::iter::once(&s.current)
             .chain(&s.parked)
@@ -510,7 +543,7 @@ fn connections(s: &State) -> El {
                 stick_bottom: false,
             });
         if connected {
-            saved = saved.h(31. * rows.len().min(5) as f32 + 5.)
+            saved = saved.h((if compact() { 47. } else { 31. }) * rows.len().min(5) as f32 + 5.)
         } else {
             saved = saved.grow(1.).min_h(0.)
         }
@@ -518,6 +551,9 @@ fn connections(s: &State) -> El {
             saved = saved.child(server_row(s, p, i))
         }
         rail = rail.child(saved);
+    }
+    if connected && compact() {
+        return rail.child(databases(s));
     }
     if connected {
         rail = rail
@@ -666,6 +702,9 @@ fn status(s: &State) -> El {
                     .on_press(|s: &mut State| s.error = None),
             );
     }
+    #[cfg(target_arch = "wasm32")]
+    let endpoint = s.name.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     let endpoint = url::Url::parse(&s.url)
         .ok()
         .map(|u| {
@@ -717,6 +756,158 @@ fn status(s: &State) -> El {
     }
     bar
 }
+fn compact() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        extern "C" {
+            #[wasm_bindgen(js_name=redwoodCompact)]
+            fn narrow() -> bool;
+        }
+        narrow()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
+fn mobile(s: &State, cx: &mut Cx<State>) -> El {
+    let connected = !s.url.is_empty();
+    let picking = !connected || s.mobile_picker;
+    let detail = s.page == Page::Browser && s.detail_visible();
+    let mut top = row()
+        .w_full()
+        .h(48.)
+        .px(12.)
+        .items_center()
+        .gap(8.)
+        .fill(PANEL)
+        .border_sides([0., 0., 1., 0.], LINE);
+    if !connected {
+        top = top
+            .child(glyph(&STACK, RED))
+            .child(bold("Redwood", 16., FG));
+        if s.busy {
+            top = top.child(spacer()).child(label("Connecting…", 13., ACCENT));
+        }
+    } else {
+        if detail && !picking {
+            top = top.child(
+                row()
+                    .h(44.)
+                    .items_center()
+                    .gap(3.)
+                    .pr(8.)
+                    .label("Back to keys")
+                    .child(glyph(&LEFT, ACCENT))
+                    .child(bold("Keys", 14., ACCENT))
+                    .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                        if s.can_leave() {
+                            tx.blur();
+                            s.close_inspector();
+                            s.restore_scroll = Some(s.browser.offsets());
+                        }
+                    }),
+            );
+        }
+        top = top.child(
+            row()
+                .grow(1.)
+                .min_w(0.)
+                .h(44.)
+                .items_center()
+                .gap(7.)
+                .label("Connections and databases")
+                .child(glyph(&SERVER, GREEN))
+                .child(bold(&s.name, 14., FG).truncate_middle().min_w(0.))
+                .child(mono(format!("db{}", s.db), 12., MUTED))
+                .child(glyph(if picking { &UP } else { &DOWN }, ACCENT))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    tx.blur();
+                    s.mobile_picker = !s.mobile_picker;
+                    if !s.mobile_picker {
+                        s.restore_scroll = Some(s.browser.offsets());
+                    }
+                }),
+        );
+        if s.read_only {
+            top = top.child(bold("Read only", 11., FOLDER_COLOR));
+        }
+    }
+    let body = if !connected && s.profiles.saved.is_empty() {
+        profiles::view(s, cx)
+    } else if picking {
+        connections(s)
+    } else {
+        match s.page {
+            Page::Console => tools::console(s, cx),
+            Page::Overview => tools::overview(s, cx),
+            _ if detail => browser::view(s, cx),
+            _ => browser::list(s),
+        }
+    };
+    // Rune keeps the canvas at layout size while the keyboard pans or covers it.
+    // Inset the workspace so canvas controls and HTML overlays share coordinates.
+    let [_, y, _, height] = cx.visible_viewport();
+    let mut root = col()
+        .instant_changes()
+        .w_full()
+        .h_full()
+        .pt(y)
+        .pb((cx.window_height() - y - height).max(0.))
+        .fill(BG)
+        .child(top)
+        .child(col().w_full().grow(1.).min_h(0.).child(body));
+    if s.error.is_some() {
+        root = root.child(status(s));
+    } else if let Some(msg) = &s.notice {
+        root = root.child(
+            label(msg, 12., GREEN)
+                .truncate()
+                .padding(8.)
+                .on_press(|s: &mut State| s.notice = None),
+        );
+    }
+    if connected {
+        let mut tabs = row()
+            .w_full()
+            .h(50.)
+            .fill(PANEL)
+            .border_sides([1., 0., 0., 0.], LINE);
+        for (page, icon, title) in [
+            (Page::Browser, &TREE, "Browser"),
+            (Page::Console, &TERM, "Console"),
+            (Page::Overview, &CHART, "Overview"),
+        ] {
+            let ink = if !picking && s.page == page {
+                ACCENT
+            } else {
+                MUTED
+            };
+            tabs = tabs.child(
+                row()
+                    .w(0.)
+                    .grow(1.)
+                    .h_full()
+                    .center()
+                    .gap(5.)
+                    .label(title)
+                    .child(glyph(icon, ink))
+                    .child(bold(title, 12., ink))
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        tx.blur();
+                        s.mobile_picker = false;
+                        s.navigate(page, tx);
+                        if page == Page::Browser {
+                            s.restore_scroll = Some(s.browser.offsets());
+                        }
+                    }),
+            );
+        }
+        root = root.child(tabs);
+    }
+    root
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_on_return();
     let title = match s.page {
@@ -725,6 +916,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Overview => "Server overview",
         Page::Console => "Redis console",
     };
+    #[cfg(target_arch = "wasm32")]
+    {
+        tools::sync_info(s, cx);
+        tools::sync_prompt(s, cx);
+    }
+    if compact() {
+        let body = mobile(s, cx)
+            .role("main")
+            .label(if s.mobile_picker || s.url.is_empty() {
+                "Connections"
+            } else {
+                title
+            });
+        #[cfg(target_arch = "wasm32")]
+        mobile::finish(cx);
+        return body;
+    }
+    #[cfg(target_arch = "wasm32")]
+    mobile::finish(cx);
     let body = match s.page {
         Page::Connections => profiles::view(s, cx),
         Page::Browser => browser::view(s, cx),
@@ -758,6 +968,7 @@ fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.batch.is_some() {
         return true;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     if e.is_command('n') {
         s.profile(None);
         return true;
@@ -814,6 +1025,15 @@ fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     true
 }
 fn main() {
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args().nth(1).as_deref() == Some("--serve") {
+        if let Err(e) = session::server::run() {
+            eprintln!("{e:#}");
+            std::process::exit(1)
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     if std::env::args().nth(1).as_deref() == Some("--store-password") {
         if let Err(e) = profiles::store_from_stdin() {
             eprintln!("{e:#}");
@@ -838,6 +1058,7 @@ fn main() {
                 long_servers(s);
                 s.sidebar_width = 390.
             }),
+            #[cfg(not(target_arch = "wasm32"))]
             ("settings", |s| {
                 preview(s);
                 s.edit_active()
@@ -870,15 +1091,18 @@ fn main() {
         ],
         families: ("system-ui, Inter", "ui-monospace, Menlo"),
         min_size: Some((1080., 640.)),
-        setup: Some(|s: &mut State, wake| s.worker = Some(session::Worker::spawn(wake))),
+        setup: Some(|s: &mut State, wake| {
+            #[cfg(target_arch = "wasm32")]
+            mobile::setup(wake.clone());
+            s.worker = Some(session::Worker::spawn(wake))
+        }),
         poll: Some(State::poll),
         on_key: Some(shortcut),
         ..AppSpec::new("Redwood", (1300., 810.), State::initial, view)
     };
-    let app = rune::App::new(spec)
-        .tab_visits_controls(true)
-        .on_close(State::shutdown)
-        .on_quit(State::shutdown);
+    let app = rune::App::new(spec).tab_visits_controls(true);
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_close(State::shutdown).on_quit(State::shutdown);
     #[cfg(target_os = "linux")]
     let app = {
         rune::set_app_id("local.redwood.redis");

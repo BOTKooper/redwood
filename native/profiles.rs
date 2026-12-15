@@ -1,7 +1,6 @@
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use redis::IntoConnectionInfo;
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -10,16 +9,7 @@ use url::Url;
 
 const LOCAL: &str = "redis://127.0.0.1:6379/0";
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct Profile {
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh: Option<String>,
-}
-
+pub use crate::protocol::Profile;
 pub struct Profiles {
     pub saved: Vec<Profile>,
     pub selected: Option<usize>,
@@ -63,6 +53,10 @@ fn profile_path(home: Option<&Path>, config: Option<&Path>) -> Result<PathBuf> {
         return Ok(path);
     }
     Ok(dir.join("redwood/connections.json"))
+}
+
+pub(crate) fn saved_profiles() -> Result<Vec<Profile>> {
+    read_profiles(&location()?)
 }
 
 fn read_profiles(path: &Path) -> Result<Vec<Profile>> {

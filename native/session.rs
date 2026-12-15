@@ -1,17 +1,22 @@
 // Each open server owns a worker, its Redis sockets and its optional SSH tunnel. A SELECT is committed
 // to the UI only after Redis accepts it and the target tree is ready.
 use super::*;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
+#[cfg(not(target_arch = "wasm32"))]
 type TunnelGuard = Arc<Mutex<Option<tunnel::Tunnel>>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 fn export(path: PathBuf, value: String) -> anyhow::Result<Event> {
     let mut file = tempfile::NamedTempFile::new_in(
         path.parent()
             .ok_or_else(|| anyhow::anyhow!("Missing directory"))?,
     )?;
-    file.write_all(&backend::bytes(&value)?)?;
+    file.write_all(&protocol::bytes(&value)?)?;
     file.persist(&path)?;
     Ok(Event::Exported(format!(
         "Saved {}",
@@ -19,10 +24,21 @@ fn export(path: PathBuf, value: String) -> anyhow::Result<Event> {
     )))
 }
 
-use std::sync::mpsc::{self, Receiver, Sender};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Receiver};
 
+enum Login {
+    Desktop,
+    #[cfg(not(target_arch = "wasm32"))]
+    Server(Option<PathBuf>),
+}
+
+// The browser forwards only the profile handle and never creates file jobs.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Job {
     Connect {
+        login: Login,
         name: String,
         url: String,
         db: i64,
@@ -35,15 +51,35 @@ enum Job {
     Export(PathBuf, String),
     Disconnect,
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub struct Worker {
     wake: rune::Waker,
     jobs: Sender<Job>,
     tunnel: TunnelGuard,
     replies: Receiver<Result<Event, String>>,
 }
+#[cfg(target_arch = "wasm32")]
+mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod server;
+#[cfg(target_arch = "wasm32")]
+pub use remote::Worker;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Command {
+    Connect(usize),
+    Select(i64, bool),
+    Run(Request, Option<String>),
+    Batch(Vec<String>, bulk::Action),
+    Disconnect,
+    Cancel,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Event {
     Connected(profiles::Profile, i64, bool, Option<String>),
     Batch(bulk::Report),
+    Progress(usize),
     Exported(String),
     Selected(i64, Option<(Vec<Key>, u64)>),
     Reply(Response),
@@ -59,6 +95,7 @@ pub enum Navigation {
     Key(String),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.tunnel.lock() {
@@ -66,6 +103,7 @@ impl Drop for Worker {
         }
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 impl Worker {
     pub fn spawn(wake: rune::Waker) -> Self {
         let (jobs, rx) = mpsc::channel();
@@ -98,6 +136,7 @@ impl Worker {
                         ))),
                         Job::Export(path, value) => export(path, value),
                         Job::Connect {
+                            login,
                             name,
                             url,
                             db,
@@ -111,9 +150,12 @@ impl Worker {
                                 read_only,
                                 ssh,
                             };
-                            let password = match &entered {
-                                Some(raw) => Some(raw.clone()),
-                                None => credentials::get(&profile)?,
+                            let password = match login {
+                                Login::Desktop => match &entered {
+                                    Some(raw) => Some(raw.clone()),
+                                    None => credentials::get(&profile)?,
+                                },
+                                Login::Server(ref path) => server::password(path.as_deref())?,
                             };
                             let url = profiles::with_password(
                                 clean,
@@ -127,9 +169,12 @@ impl Worker {
                             };
                             let cluster = backend.is_cluster();
                             // Only remember a new password after Redis accepted it.
-                            let warning = entered.and_then(|secret| {
-                                credentials::remember_after_login(&profile, &secret)
-                            });
+                            let warning = match login {
+                                Login::Desktop => entered.and_then(|secret| {
+                                    credentials::remember_after_login(&profile, &secret)
+                                }),
+                                Login::Server(_) => None,
+                            };
                             active = Some(backend);
                             *guard.lock().unwrap() = t;
                             Ok(Event::Connected(profile, db, cluster, warning))
@@ -168,6 +213,13 @@ impl Worker {
 }
 
 // Conservative local guard for read-only profiles. Redis ACLs remain authoritative.
+fn allows_read(req: &Request) -> bool {
+    match req {
+        Request::Stats | Request::Scan { .. } | Request::Inspect { .. } => true,
+        Request::Console(line) => read_command(line),
+        _ => false,
+    }
+}
 fn read_command(line: &str) -> bool {
     let Ok(words) = shell_words::split(line) else {
         return false;
@@ -193,6 +245,15 @@ fn read_command(line: &str) -> bool {
     }
 }
 impl State {
+    pub fn stop_batch(&self) {
+        if let Some(progress) = &self.batch {
+            progress.cancel();
+            #[cfg(target_arch = "wasm32")]
+            if let Some(worker) = &self.worker {
+                worker.cancel();
+            }
+        }
+    }
     pub fn start_batch(&mut self, keys: Vec<String>, action: bulk::Action) {
         if self.read_only || self.busy || keys.is_empty() || self.inspector.dirty() {
             return;
@@ -227,6 +288,15 @@ impl State {
         } else {
             "txt"
         };
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx;
+            match protocol::bytes(&value) {
+                Ok(data) => remote::download(&format!("{name}.{ext}"), &data),
+                Err(e) => self.error = Some(e.to_string()),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         tx.save_file(
             rune::FileDialogOptions {
                 title: "Export raw value".into(),
@@ -265,7 +335,7 @@ impl State {
             self.replacing_detail |= replaces;
             self.pending += 1;
             self.busy = true;
-            self.started.get_or_insert_with(std::time::Instant::now);
+            self.started.get_or_insert_with(web_time::Instant::now);
         } else {
             let message = "The Redis worker is unavailable. Reopen Redwood.".to_string();
             self.loading_key = None;
@@ -312,6 +382,7 @@ impl State {
         let db = endpoint.path().trim_matches('/').parse().unwrap_or(0);
         self.error = None;
         self.queue(Job::Connect {
+            login: Login::Desktop,
             name,
             url,
             db,
@@ -438,13 +509,7 @@ impl State {
             return;
         }
         self.error = None;
-        if self.read_only
-            && !match &req {
-                Request::Stats | Request::Scan { .. } | Request::Inspect { .. } => true,
-                Request::Console(line) => read_command(line),
-                _ => false,
-            }
-        {
+        if self.read_only && !allows_read(&req) {
             let msg = "This command is unavailable on a read-only connection.".to_string();
             self.tools.failed(msg.clone());
             self.error = Some(msg);
@@ -515,6 +580,11 @@ impl State {
     // Only an accepted detail reply should move the tree or announce a key.
     fn receive(&mut self, event: Event) -> Option<&str> {
         match event {
+            Event::Progress(n) => {
+                if let Some(progress) = &self.batch {
+                    progress.update(n);
+                }
+            }
             Event::Batch(report) => {
                 self.batch = None;
                 if report.action == bulk::Action::Delete {
@@ -643,6 +713,10 @@ impl State {
         if changed {
             tx.wake_after(std::time::Duration::from_millis(100))
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            changed |= mobile::poll(self, tx);
+        }
         while let Some(worker) = self.opening.as_ref().or(self.worker.as_ref()) {
             let reply = match worker.replies.try_recv() {
                 Ok(reply) => reply,
@@ -655,14 +729,16 @@ impl State {
                     self.replacing_detail = false;
                     self.busy = false;
                     self.pending = 0;
-                    let message = "Redis worker stopped. Reopen Redwood.".to_string();
                     self.loading_key = None;
+                    let message = "Redis worker stopped. Reopen Redwood.".to_string();
                     self.tools.failed(message.clone());
                     self.error = Some(message);
                     return true;
                 }
             };
-            self.pending = self.pending.saturating_sub(1);
+            if !matches!(reply, Ok(Event::Progress(_))) {
+                self.pending = self.pending.saturating_sub(1);
+            }
             self.busy = self.pending != 0;
             if !self.busy {
                 self.replacing_detail = false;
@@ -723,7 +799,7 @@ impl State {
             }
         }
         // Drain ready replies before deciding whether to show a running command.
-        changed |= self.tools.poll_command(std::time::Instant::now(), tx);
+        changed |= self.tools.poll_command(web_time::Instant::now(), tx);
         if !self.busy
             && let Some(target) = self.queued_server.take()
         {

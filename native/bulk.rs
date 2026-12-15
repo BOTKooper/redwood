@@ -1,14 +1,16 @@
+#[cfg(not(target_arch = "wasm32"))]
 use super::*;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
 };
 
-#[derive(Debug, Copy, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Copy, Clone, PartialEq)]
 pub enum Action {
     Delete,
     Expire(i64),
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub action: Action,
     pub total: usize,
@@ -31,6 +33,12 @@ impl Progress {
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed)
     }
+    pub fn processed(&self) -> usize {
+        self.processed.load(Relaxed)
+    }
+    pub fn update(&self, count: usize) {
+        self.processed.store(count, Relaxed)
+    }
     pub fn description(&self) -> String {
         format!(
             "{} · {} of {} keys",
@@ -39,11 +47,12 @@ impl Progress {
             } else {
                 "Applying changes"
             },
-            self.processed.load(Relaxed),
+            self.processed(),
             self.total
         )
     }
 }
+#[cfg(not(target_arch = "wasm32"))]
 pub fn apply(db: &mut Backend, keys: Vec<String>, action: Action, progress: &Progress) -> Report {
     let mut report = Report {
         action,

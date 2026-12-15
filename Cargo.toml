@@ -9,17 +9,29 @@ name = "redwood"
 path = "native/main.rs"
 
 [dependencies]
-rune = { features = ["native-file-dialog"], git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
-redis = { version = "0.32", features = ["tls-native-tls"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "259e751364cf1ffcd7493727a743f26d2eaa3c3e" }
 anyhow = "1"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 url = "2"
 shell-words = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+
+web-time = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+redis = { version = "0.32", features = ["tls-native-tls"] }
 tempfile = "3"
 blake3 = "1"
 libc = "0.2"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+
+[features]
+default = ["rune/native-file-dialog"]
 
 [profile.dev]
 debug = 0
