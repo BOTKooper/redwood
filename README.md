@@ -11,7 +11,7 @@ Download the AppImage or tarball and its matching `.sha256` file from [GitHub Re
 To run the AppImage, open a terminal in the download directory and substitute the version you downloaded.
 
 ```sh
-image=Redwood-0.1.4-linux-x86_64.AppImage
+image=Redwood-0.2.0-linux-x86_64.AppImage
 sha256sum --check "$image.sha256"
 chmod +x "$image"
 "./$image"
@@ -22,7 +22,7 @@ If FUSE is unavailable, run `APPIMAGE_EXTRACT_AND_RUN=1 "./$image"`.
 For the tarball, extract the archive and run `bin/redwood`, or install it for your user with the following commands in the download directory. Use the version you downloaded.
 
 ```sh
-archive=Redwood-0.1.4-linux-x86_64.tar.gz
+archive=Redwood-0.2.0-linux-x86_64.tar.gz
 sha256sum --check "$archive.sha256"
 mkdir -p "$HOME/.local"
 tar -xzf "$archive" -C "$HOME/.local"
