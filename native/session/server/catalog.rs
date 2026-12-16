@@ -29,9 +29,13 @@ struct Writer {
 
 impl Catalog {
     pub fn open() -> Result<Self> {
-        let (path, seed) = match std::env::var_os("REDWOOD_SERVER_PROFILES") {
-            Some(path) => (PathBuf::from(path), None),
-            None => {
+        let (path, seed) = match (
+            std::env::var_os("REDWOOD_SERVER_PROFILES"),
+            std::env::var_os("REDWOOD_DATA_DIR"),
+        ) {
+            (Some(path), _) => (PathBuf::from(path), None),
+            (_, Some(dir)) => (PathBuf::from(dir).join("connections.json"), None),
+            (None, None) => {
                 let desktop = profiles::location()?;
                 (
                     desktop.with_file_name("server-connections.json"),

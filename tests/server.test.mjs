@@ -13,7 +13,7 @@ test("headless startup, embedded UI and private profile handles",
         const home = await mkdtemp(join(tmpdir(), "redwood-test-"));
         t.after(() => rm(home, {recursive:true, force:true}));
         const env = {...process.env, HOME:home, XDG_CONFIG_HOME:join(home,"xdg")};
-        for (const key of ["DISPLAY","WAYLAND_DISPLAY","REDWOOD_SERVER_PROFILES"]) delete env[key];
+        for (const key of ["DISPLAY","WAYLAND_DISPLAY","REDWOOD_SERVER_PROFILES","REDWOOD_DATA_DIR"]) delete env[key];
         async function profile(dir, name) {
             await mkdir(dir, {recursive:true});
             const file = join(dir, "connections.json");
@@ -92,6 +92,10 @@ test("headless startup, embedded UI and private profile handles",
             await check("Browser");
             assert.equal(await readFile(desktop,"utf8"),original);
         }
+        env.REDWOOD_DATA_DIR = join(home,"data");
+        await profile(env.REDWOOD_DATA_DIR, "Volume");
+        await check("Volume","Saved");
+        await check("Saved");
         env.REDWOOD_SERVER_PROFILES = await profile(join(home,"explicit"), "Explicit");
         await check("Explicit");
     });
