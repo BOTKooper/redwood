@@ -1,5 +1,5 @@
-// One authenticated WebSocket owns one desktop worker. Commands cannot supply
-// an endpoint, a password, an SSH host or a server-side file path.
+// Each WebSocket owns one Redis worker. Only the server resolves saved credentials.
+mod catalog;
 use super::*;
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -12,15 +12,8 @@ use axum::{
     response::{IntoResponse, Response as HttpResponse},
     routing::get,
 };
-use std::net::SocketAddr;
+use catalog::{Catalog, Entry};
 use tokio::sync::Notify;
-
-#[derive(Clone, serde::Deserialize)]
-struct Entry {
-    #[serde(flatten)]
-    profile: Profile,
-    password_file: Option<PathBuf>,
-}
 
 pub(super) fn password(path: Option<&std::path::Path>) -> Result<Option<String>> {
     path.map(|file| {
@@ -30,154 +23,120 @@ pub(super) fn password(path: Option<&std::path::Path>) -> Result<Option<String>>
     .transpose()
 }
 
-fn profiles_for_server() -> Result<Vec<Entry>> {
-    let Some(path) = std::env::var_os("REDWOOD_SERVER_PROFILES") else {
-        return Ok(profiles::saved_profiles()?
-            .into_iter()
-            .map(|profile| Entry {
-                profile,
-                password_file: None,
-            })
-            .collect());
-    };
-    let entries: Vec<Entry> = serde_json::from_slice(&std::fs::read(path)?)?;
-    for entry in &entries {
-        let (url, secret) = profiles::split_url(&entry.profile.url)?;
-        ensure!(secret.is_none(), "Use password_file for server credentials");
-        if let Some(alias) = &entry.profile.ssh {
-            crate::tunnel::validate(alias, &url)?;
-        }
-        if let Some(path) = &entry.password_file {
-            ensure!(path.is_absolute(), "password_file must be an absolute path");
-        }
-    }
-    Ok(entries)
-}
-
 #[derive(Clone)]
 struct Server {
-    instance: u128,
-    address: SocketAddr,
-    owner: Option<u64>,
-    profiles: Arc<Vec<Entry>>,
+    instance: String,
+    catalog: Arc<Catalog>,
 }
 
-fn tailscale(args: &[&str]) -> Result<String> {
-    let output = std::process::Command::new("tailscale")
-        .args(args)
-        .output()
-        .context("Run tailscale on the server to bind a tailnet address")?;
-    ensure!(
-        output.status.success(),
-        "Tailscale could not verify the address"
-    );
-    Ok(String::from_utf8(output.stdout)?)
+// Keep browser mutations and sockets same-origin, including behind an HTTPS proxy.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok());
+    host.is_some()
+        && origin.and_then(|o| {
+            o.strip_prefix("http://")
+                .or_else(|| o.strip_prefix("https://"))
+        }) == host
 }
 
-fn owner(ip: std::net::IpAddr) -> Result<u64> {
-    let info: serde_json::Value =
-        serde_json::from_str(&tailscale(&["whois", "--json", &ip.to_string()])?)?;
-    info["UserProfile"]["ID"]
-        .as_u64()
-        .filter(|id| *id != 0)
-        .context("No Tailscale user for this device")
-}
-
-fn access(bind: SocketAddr) -> Result<Option<u64>> {
-    if bind.ip().is_loopback() {
-        return Ok(None);
-    }
-    let ip = tailscale(&["ip", "-4"])?;
-    ensure!(
-        ip.trim() == bind.ip().to_string(),
-        "Use loopback or this machine's Tailscale IPv4 address"
-    );
-    Ok(Some(owner(bind.ip())?))
-}
-
-async fn authorize(
+async fn check_editor(
     Shared(server): Shared<Server>,
-    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> HttpResponse {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok());
-    let addr = server.address;
-    let valid_host = host == Some(addr.to_string().as_str())
-        || (addr.ip().is_loopback() && host == Some(format!("localhost:{}", addr.port()).as_str()));
-    if !valid_host {
-        return StatusCode::FORBIDDEN.into_response();
+    let headers = request.headers();
+    if headers
+        .get("x-redwood-instance")
+        .and_then(|h| h.to_str().ok())
+        != Some(&server.instance)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "The server restarted. Reload Redwood.",
+        )
+            .into_response();
     }
-    let allowed = match server.owner {
-        None => peer.ip().is_loopback(),
-        Some(user) => tokio::task::spawn_blocking(move || owner(peer.ip()).ok() == Some(user))
-            .await
-            .unwrap_or(false),
-    };
-    if !allowed {
+    if request.method() != axum::http::Method::GET && !same_origin(headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(request).await
 }
 
-fn asset(name: &str) -> Option<(&'static str, &'static [u8])> {
+struct Asset {
+    mime: &'static str,
+    bytes: &'static [u8],
+    gzip: Option<&'static [u8]>,
+}
+
+fn asset(name: &str) -> Option<Asset> {
     include!(concat!(env!("OUT_DIR"), "/assets.rs"))
 }
 
 pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(2);
-    let bind: SocketAddr = args
-        .next()
-        .unwrap_or_else(|| "127.0.0.1:8080".into())
-        .parse()
-        .context("Usage: redwood --serve [127.0.0.1:8080]")?;
-    ensure!(
-        args.next().is_none(),
-        "Usage: redwood --serve [127.0.0.1:8080]"
-    );
-    let owner = access(bind)?;
+    let mut host = String::from("127.0.0.1");
+    let mut port = 8080;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--host" => host = args.next().context("Missing --host address")?,
+            "--port" => {
+                port = args
+                    .next()
+                    .context("Missing --port number")?
+                    .parse()
+                    .context("Invalid --port number")?
+            }
+            _ => anyhow::bail!("Usage: redwood --serve [--host HOST] [--port PORT]"),
+        }
+    }
+
     ensure!(
         asset("app_bg.wasm").is_some(),
         "This desktop-only build has no web assets. Run scripts/build-web.sh first."
     );
-    let profiles = Arc::new(profiles_for_server()?);
+    let catalog = Arc::new(Catalog::open()?);
     tokio::runtime::Runtime::new()?.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
         let address = listener.local_addr()?;
-        println!("Redwood · {} profiles · http://{address}/", profiles.len());
+        println!(
+            "Redwood · {} profiles · http://{address}/",
+            catalog.entries.borrow().len()
+        );
         let state = Server {
             instance: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos(),
-            address,
-            profiles,
-            owner,
+                .as_nanos()
+                .to_string(),
+            catalog,
         };
-        axum::serve(
-            listener,
-            router(state).into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await?;
+        axum::serve(listener, router(state)).await?;
         Ok(())
     })
 }
 
 fn router(state: Server) -> Router {
     Router::new()
-        .route("/profiles", get(catalog))
+        .route("/profiles", axum::routing::post(catalog::save))
+        .route(
+            "/profiles/{id}",
+            get(catalog::detail)
+                .put(catalog::save)
+                .delete(catalog::remove),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            check_editor,
+        ))
+        .route("/profiles", get(catalog::list))
         .route("/session", get(upgrade))
         .fallback(get(files))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            authorize,
-        ))
         .layer(axum::middleware::map_response(
             |mut response: HttpResponse| async move {
                 let headers = response.headers_mut();
-                headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+                headers
+                    .entry(header::CACHE_CONTROL)
+                    .or_insert("no-store".parse().unwrap());
                 headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
                 headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
                 headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
@@ -187,21 +146,55 @@ fn router(state: Server) -> Router {
         .with_state(state)
 }
 
-async fn files(uri: Uri) -> HttpResponse {
-    let (mime, bytes): (&str, &[u8]) = match uri.path() {
-        "/" => (
-            "text/html; charset=utf-8",
-            include_bytes!("../../web/index.html"),
-        ),
-        "/session.js" => ("text/javascript", include_bytes!("../../web/session.js")),
-        "/mobile.js" => ("text/javascript", include_bytes!("../../web/mobile.js")),
-        "/boot.js" => ("text/javascript", include_bytes!("../../web/boot.js")),
-        path => match asset(path.trim_start_matches('/')) {
-            Some(data) => data,
-            None => return StatusCode::NOT_FOUND.into_response(),
-        },
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|coding| {
+            let mut parts = coding.split(';').map(str::trim);
+            parts.next().is_some_and(|s| s.eq_ignore_ascii_case("gzip"))
+                && parts.all(|param| {
+                    param.split_once('=').is_some_and(|(key, value)| {
+                        key.trim().eq_ignore_ascii_case("q")
+                            && value.trim().parse::<f32>().is_ok_and(|q| q > 0. && q <= 1.)
+                    })
+                })
+        })
+}
+
+async fn files(uri: Uri, request: HeaderMap) -> HttpResponse {
+    let path = uri.path();
+    let versioned =
+        option_env!("REDWOOD_ASSET_PREFIX").and_then(|prefix| path.strip_prefix(prefix));
+    let name = match path {
+        "/" => "index.html",
+        _ => versioned.unwrap_or_else(|| path.trim_start_matches('/')),
     };
-    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
+    let Some(asset) = asset(name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let gzip = asset.gzip.filter(|_| accepts_gzip(&request));
+    let mut response = (
+        [(header::CONTENT_TYPE, asset.mime)],
+        gzip.unwrap_or(asset.bytes),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    if versioned.is_some() && name != "index.html" {
+        headers.insert(
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".parse().unwrap(),
+        );
+    }
+    if asset.gzip.is_some() {
+        headers.insert(header::VARY, "Accept-Encoding".parse().unwrap());
+    }
+    if gzip.is_some() {
+        headers.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    }
+    response
 }
 
 fn public_profile(index: usize, p: &Profile) -> Profile {
@@ -217,38 +210,14 @@ fn public_profile(index: usize, p: &Profile) -> Profile {
     }
 }
 
-async fn catalog(Shared(server): Shared<Server>) -> HttpResponse {
-    let mut response = axum::Json(
-        server
-            .profiles
-            .iter()
-            .enumerate()
-            .map(|(n, p)| public_profile(n, &p.profile))
-            .collect::<Vec<_>>(),
-    )
-    .into_response();
-    response.headers_mut().insert(
-        "x-redwood-instance",
-        server.instance.to_string().parse().unwrap(),
-    );
-    response
-}
-
 async fn upgrade(
     uri: Uri,
     Shared(server): Shared<Server>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> HttpResponse {
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    let origin = headers.get(header::ORIGIN).and_then(|h| h.to_str().ok());
-    // A profile index is meaningful only in the process that issued it.
     if uri.query() != Some(format!("instance={}", server.instance).as_str())
-        || host.is_none()
-        || origin.and_then(|o| {
-            o.strip_prefix("http://")
-                .or_else(|| o.strip_prefix("https://"))
-        }) != host
+        || !same_origin(&headers)
     {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -273,7 +242,10 @@ impl Connection {
     fn job(&mut self, cmd: Command, profiles: &[Entry]) -> Result<Job> {
         ensure!(self.opening.is_none(), "Connection in progress");
         if let Command::Connect(n) = cmd {
-            let entry = profiles.get(n).context("Unknown server")?;
+            let entry = profiles
+                .iter()
+                .find(|e| e.id == n)
+                .context("Connection changed. Reload Redwood.")?;
             let p = &entry.profile;
             let public = public_profile(n, p);
             let db = url::Url::parse(&public.url)?
@@ -282,7 +254,7 @@ impl Connection {
                 .parse()?;
             self.opening = Some(public);
             return Ok(Job::Connect {
-                login: Login::Server(entry.password_file.clone()),
+                login: Login::Server(entry.password_file.clone(), entry.password.clone()),
                 name: p.name.clone(),
                 url: p.url.clone(),
                 db,
@@ -326,11 +298,19 @@ async fn session(mut socket: WebSocket, server: Server) {
         opening: None,
         batch: None,
     };
+    let mut entries = server.catalog.entries.subscribe();
     let mut pending = 0usize;
     let mut updates = tokio::time::interval(Duration::from_millis(150));
     updates.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
+            _ = entries.changed() => {
+                let latest = entries.borrow_and_update();
+                if state.current.iter().chain(&state.opening).any(|p| {
+                    !latest.iter().any(|e| public_profile(e.id, &e.profile) == *p)
+                }) { break; }
+            }
             incoming = socket.recv() => {
                 let Some(Ok(message)) = incoming else { break };
                 let Message::Text(data) = message else {
@@ -347,7 +327,8 @@ async fn session(mut socket: WebSocket, server: Server) {
                 if pending >= 16 || (pending > 0 && matches!(cmd, Command::Connect(_) | Command::Disconnect)) {
                     break;
                 }
-                match state.job(cmd, &server.profiles) {
+                let result = state.job(cmd, &entries.borrow());
+                match result {
                     Ok(job) => {
                         if !matches!(job, Job::Disconnect) { pending += 1 }
                         if worker.jobs.send(job).is_err() { break }
@@ -394,7 +375,7 @@ mod tests {
         }
     }
     #[test]
-    fn headless_login_uses_only_explicit_files() {
+    fn external_password_files_preserve_spaces() {
         assert_eq!(password(None).unwrap(), None);
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "  password  \r\n").unwrap();
@@ -402,11 +383,12 @@ mod tests {
             password(Some(file.path())).unwrap().as_deref(),
             Some("  password  ")
         );
-        assert_eq!(access("127.0.0.1:8080".parse().unwrap()).unwrap(), None);
     }
     #[test]
     fn only_the_server_resolves_profile_handles() {
         let profiles = [Entry {
+            id: 0,
+            password: None,
             profile: profile(),
             password_file: Some("/private/test".into()),
         }];
@@ -425,7 +407,7 @@ mod tests {
         assert!(matches!(
             job,
             Job::Connect {
-                login: Login::Server(Some(_)),
+                login: Login::Server(Some(_), None),
                 db: 4,
                 read_only: true,
                 ssh: Some(_),

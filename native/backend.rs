@@ -161,7 +161,7 @@ impl Node {
         // or an arbitrary console command is ambiguous and must never replay.
         let mut retry = matches!(
             req,
-            Request::Stats | Request::Inspect { .. } | Request::Scan { .. }
+            Request::Stats | Request::Overview | Request::Inspect { .. } | Request::Scan { .. }
         );
         loop {
             let result = self.execute(req, expected, ask);
@@ -184,7 +184,7 @@ impl Node {
         let client = self.client.clone();
         let con = self.connection()?;
         match req {
-            Stats => stats(con).map(Response::Stats),
+            Stats | Overview => stats(con).map(Response::Stats),
             Scan { pattern, cursor } => scan(con, pattern, *cursor),
             Inspect { key, cursor } => inspect(con, key.clone(), cursor, ask).map(Response::Detail),
             Write {

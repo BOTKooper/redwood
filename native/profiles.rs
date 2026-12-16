@@ -24,7 +24,7 @@ pub struct Profiles {
     file: Result<PathBuf, String>,
 }
 
-fn location() -> Result<PathBuf> {
+pub(crate) fn location() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     profile_path(home.as_deref(), config.as_deref())
@@ -53,10 +53,6 @@ fn profile_path(home: Option<&Path>, config: Option<&Path>) -> Result<PathBuf> {
         return Ok(path);
     }
     Ok(dir.join("redwood/connections.json"))
-}
-
-pub(crate) fn saved_profiles() -> Result<Vec<Profile>> {
-    read_profiles(&location()?)
 }
 
 fn read_profiles(path: &Path) -> Result<Vec<Profile>> {

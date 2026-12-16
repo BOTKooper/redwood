@@ -31,7 +31,7 @@ use std::sync::mpsc::{self, Receiver};
 enum Login {
     Desktop,
     #[cfg(not(target_arch = "wasm32"))]
-    Server(Option<PathBuf>),
+    Server(Option<PathBuf>, Option<String>),
 }
 
 // The browser forwards only the profile handle and never creates file jobs.
@@ -155,7 +155,10 @@ impl Worker {
                                     Some(raw) => Some(raw.clone()),
                                     None => credentials::get(&profile)?,
                                 },
-                                Login::Server(ref path) => server::password(path.as_deref())?,
+                                Login::Server(ref path, ref password) => match password {
+                                    Some(value) => Some(value.clone()),
+                                    None => server::password(path.as_deref())?,
+                                },
                             };
                             let url = profiles::with_password(
                                 clean,
@@ -173,7 +176,7 @@ impl Worker {
                                 Login::Desktop => entered.and_then(|secret| {
                                     credentials::remember_after_login(&profile, &secret)
                                 }),
-                                Login::Server(_) => None,
+                                Login::Server(..) => None,
                             };
                             active = Some(backend);
                             *guard.lock().unwrap() = t;
@@ -215,7 +218,7 @@ impl Worker {
 // Conservative local guard for read-only profiles. Redis ACLs remain authoritative.
 fn allows_read(req: &Request) -> bool {
     match req {
-        Request::Stats | Request::Scan { .. } | Request::Inspect { .. } => true,
+        Request::Stats | Request::Overview | Request::Scan { .. } | Request::Inspect { .. } => true,
         Request::Console(line) => read_command(line),
         _ => false,
     }
@@ -320,7 +323,7 @@ impl State {
             Job::Batch(..)
                 | Job::Export(..)
                 | Job::Run(
-                    Request::Stats | Request::Scan { .. } | Request::Console(_),
+                    Request::Stats | Request::Overview | Request::Scan { .. } | Request::Console(_),
                     _
                 )
         );
@@ -539,7 +542,11 @@ impl State {
         if self.busy {
             return;
         }
-        self.send(Request::Stats);
+        self.send(if self.page == Page::Overview {
+            Request::Overview
+        } else {
+            Request::Stats
+        });
         self.scan(false);
     }
     // Keep the last successful inspector intact until the new key arrives.
@@ -798,6 +805,10 @@ impl State {
                 }
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        if !self.busy {
+            changed |= profiles::poll(self);
+        }
         // Drain ready replies before deciding whether to show a running command.
         changed |= self.tools.poll_command(web_time::Instant::now(), tx);
         if !self.busy
@@ -828,7 +839,7 @@ impl State {
         }
         if self.page == Page::Overview {
             if now >= self.next_refresh && !self.busy {
-                self.queue(Job::Run(Request::Stats, None));
+                self.queue(Job::Run(Request::Overview, None));
                 self.next_refresh = now + 3.;
                 changed = true
             }

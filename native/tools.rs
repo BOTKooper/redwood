@@ -1,7 +1,7 @@
 //! Diagnostics for the current connection. Commands and replies stay in memory.
 use super::*;
 use rune::{Key as InputKey, Shape, Tx, canvas};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 use web_time::Instant;
 
@@ -26,6 +26,8 @@ pub struct Tools {
     position: Option<usize>,
     draft: String,
     samples: VecDeque<Sample>,
+    node: Option<String>,
+    node_samples: HashMap<String, VecDeque<Sample>>,
     cursor: Option<(HistorySource, usize)>,
     confirm: Option<String>,
 }
@@ -64,22 +66,54 @@ impl Tools {
     }
 
     pub fn sample(&mut self, stats: &Stats) {
-        let bytes = stats
-            .info
-            .lines()
-            .find_map(|l| l.strip_prefix("used_memory:")?.parse().ok())
-            .unwrap_or_default();
-        self.samples.push_back(Sample {
-            values: [stats.size, bytes, stats.ops, stats.clients],
-            time: chrono::Local::now(),
-            memory: stats.memory.clone(),
-        });
-        if self.samples.len() > MAX_SAMPLES {
-            self.samples.pop_front();
-            if let Some((_, i)) = &mut self.cursor {
-                *i = i.saturating_sub(1)
+        let now = chrono::Local::now();
+        let record = |history: &mut VecDeque<Sample>, stats: &Stats| {
+            history.push_back(Sample {
+                values: [stats.size, stats.memory_bytes(), stats.ops, stats.clients],
+                time: now,
+                memory: stats.memory.clone(),
+            });
+            if history.len() > MAX_SAMPLES {
+                history.pop_front();
             }
+        };
+        // Track the endpoint, not its position in the slot map. A failover can
+        // reorder nodes or remove the one being inspected.
+        self.node_samples
+            .retain(|address, _| stats.nodes().any(|(a, _)| a == address));
+        if self.node.as_ref().is_some_and(|a| {
+            !stats
+                .nodes()
+                .any(|(address, stats)| address == a && stats.is_some())
+        }) {
+            self.select_node(None);
         }
+        if self.history_samples().len() == MAX_SAMPLES
+            && let Some((_, i)) = &mut self.cursor
+        {
+            *i = i.saturating_sub(1);
+        }
+        record(&mut self.samples, stats);
+        for (address, sample) in stats.nodes() {
+            let Some(node) = sample else { continue };
+            record(
+                self.node_samples.entry(address.to_owned()).or_default(),
+                node,
+            );
+        }
+    }
+
+    fn history_samples(&self) -> &VecDeque<Sample> {
+        self.node
+            .as_ref()
+            .and_then(|a| self.node_samples.get(a))
+            .unwrap_or(&self.samples)
+    }
+
+    fn select_node(&mut self, address: Option<String>) {
+        self.node = address;
+        self.filter.clear();
+        self.clear_cursor();
     }
 
     pub fn clear_cursor(&mut self) {
@@ -808,7 +842,7 @@ fn nearest_sample(x: f32, width: f32, count: usize) -> Option<usize> {
     Some((fraction * (count - 1) as f32).round() as usize)
 }
 fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
-    let samples = &tools.samples;
+    let samples = tools.history_samples();
     let key = format!("chart-{index}");
     let width = cx.layout_with(&key, |rect| rect[2]).unwrap_or_default();
     let mut shape = Shape::new().view_box(160.0, 36.0);
@@ -857,7 +891,7 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
                 tx.live_only();
                 return;
             }
-            let next = nearest_sample(p.x, width, s.tools.samples.len())
+            let next = nearest_sample(p.x, width, s.tools.history_samples().len())
                 .map(|i| (HistorySource::Chart(index), i));
             if s.tools.cursor == next {
                 tx.live_only()
@@ -876,8 +910,16 @@ fn sparkline(tools: &Tools, index: usize, color: Color, cx: &Cx<State>) -> El {
         })
 }
 
+fn overview_stats(s: &State) -> &Stats {
+    s.tools
+        .node
+        .as_ref()
+        .and_then(|address| s.stats.nodes().find(|(a, _)| a == address)?.1)
+        .unwrap_or(&s.stats)
+}
+
 fn metrics(s: &State, cx: &Cx<State>) -> El {
-    let stats = &s.stats;
+    let stats = overview_stats(s);
     let mut rows = col().w_full();
     let mut strip = row().w_full().border_sides([0., 0., 1., 0.], LINE);
     for (index, (name, value, color)) in [
@@ -889,14 +931,14 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
     .into_iter()
     .enumerate()
     {
-        if index > 0 && stats.info.is_empty() {
+        if index > 0 && !stats.has_info() {
             break;
         }
         let mut title = label(name, 12., MUTED);
         let mut value = value;
         let mut ink = FG;
         if let Some((chart, i)) = s.tools.cursor
-            && let Some(sample) = s.tools.samples.get(i)
+            && let Some(sample) = s.tools.history_samples().get(i)
         {
             ink = color;
             value = if index == 1 {
@@ -927,14 +969,14 @@ fn metrics(s: &State, cx: &Cx<State>) -> El {
     let strip = if compact() { rows.child(strip) } else { strip };
     // The four plots share a cursor. Expose one time axis to keyboard and
     // assistive technology users, with all readings for the same instant.
-    let Some(last) = s.tools.samples.len().checked_sub(1) else {
+    let Some(last) = s.tools.history_samples().len().checked_sub(1) else {
         return strip;
     };
     let current = s.tools.cursor.map_or(last, |(_, i)| i.min(last));
-    let sample = &s.tools.samples[current];
+    let sample = &s.tools.history_samples()[current];
     let [keys, bytes, ops, clients] = sample.values;
     let mut reading = format!("{}, {keys} keys", sample.time.format("%H:%M:%S"));
-    if !stats.info.is_empty() {
+    if stats.has_info() {
         reading.push_str(&format!(
             ", {bytes} bytes, {ops} commands per second, {clients} clients"
         ));
@@ -1001,17 +1043,17 @@ pub fn sync_info(s: &State, cx: &Cx<State>) {
     if s.page == Page::Overview
         && !(compact() && s.mobile_picker)
         && !s.url.is_empty()
-        && !s.stats.info.is_empty()
+        && !overview_stats(s).info.is_empty()
         && let Some([x, y, w, h]) = cx.window_layout("server-info")
     {
         let q = s.tools.filter.text.trim().to_lowercase();
-        let rows: Vec<_> = info_rows(&s.stats.info, &q).collect();
+        let rows: Vec<_> = info_rows(&overview_stats(s).info, &q).collect();
         render(
             x,
             y,
             w,
             h,
-            &format!("{}:{}:{q}", s.server_id, s.db),
+            &format!("{}:{}:{:?}:{q}", s.server_id, s.db, s.tools.node),
             &serde_json::to_string(&rows).unwrap(),
         );
     } else {
@@ -1037,7 +1079,7 @@ fn info_table(s: &State) -> El {
         });
     let mut previous = "";
     let mut count = 0;
-    for (section, field, value) in info_rows(&s.stats.info, &query) {
+    for (section, field, value) in info_rows(&overview_stats(s).info, &query) {
         let heading = section != previous;
         previous = section;
         if heading && !section.is_empty() {
@@ -1080,7 +1122,190 @@ fn info_table(s: &State) -> El {
     list
 }
 
+fn replica_link(stats: Option<&Stats>) -> (&'static str, Color) {
+    let Some(stats) = stats else {
+        return ("Unavailable", MUTED);
+    };
+    if stats.info_field("master_sync_in_progress") == Some("1") {
+        return ("Syncing", FOLDER_COLOR);
+    }
+    match stats.info_field("master_link_status") {
+        Some("up") => ("Link up", GREEN),
+        Some("down") => ("Link down", RED),
+        _ => ("Unknown", MUTED),
+    }
+}
+
+const NODE_HEIGHT: f32 = 84.;
+const NODE_GAP: f32 = 12.;
+
+fn node_card(address: &str, stats: Option<&Stats>, slots: Option<usize>, narrow: bool) -> El {
+    let (role, color, detail, detail_color) = match slots {
+        Some(slots) => ("Primary", ACCENT, format!("{slots} slots"), MUTED),
+        None => {
+            let (link, ink) = replica_link(stats);
+            ("Replica", GREEN, link.to_owned(), ink)
+        }
+    };
+    let address = address.to_owned();
+    let metrics = match stats {
+        None => "No metrics".into(),
+        Some(s) if s.info.is_empty() => format!("{} keys", s.size),
+        Some(s) if narrow => format!("{} keys · {}", s.size, s.memory),
+        Some(s) => format!(
+            "{} keys   ·   {}   ·   {} ops/s   ·   {} clients",
+            s.size, s.memory, s.ops, s.clients
+        ),
+    };
+    interactive(
+        col()
+            .key(format!("node-{address}"))
+            .role("button")
+            .label(format!("Inspect {role} {address}"))
+            .description(format!("{detail}, {metrics}"))
+            .w_full()
+            .h(NODE_HEIGHT)
+            .px(if narrow { 9. } else { 14. })
+            .justify_center()
+            .gap(6.)
+            .fill(PANEL)
+            .border(1., color.alpha(0.35))
+            .radius(8.)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(4.)
+                    .child(bold(role, 12., color))
+                    .child(spacer())
+                    .child(label(detail, 11., detail_color)),
+            )
+            .child(
+                mono(&address, if narrow { 12. } else { 14. }, FG)
+                    .w_full()
+                    .truncate_middle(),
+            )
+            .child(
+                label(metrics, if narrow { 11. } else { 12. }, MUTED)
+                    .w_full()
+                    .truncate(),
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.tools.select_node(Some(address.clone()));
+                tx.focus("cluster-back", tx.focus_visible());
+                tx.scroll_to_y("server-info", 0.);
+            }),
+    )
+    .disabled(stats.is_none())
+}
+
+// Draw one directed branch per replica. Slot ranges can repeat the same
+// primary, and a single primary may have any number of replicas.
+fn replication_links(replicas: &[ReplicaStats], width: f32, height: f32) -> El {
+    let mid = width / 2.;
+    let y = height / 2.;
+    let mut shape = Shape::new()
+        .view_box(width, height)
+        .stroke([[0., y], [mid, y]], 1.6, ACCENT);
+    if replicas.len() > 1 {
+        shape = shape.stroke(
+            [[mid, NODE_HEIGHT / 2.], [mid, height - NODE_HEIGHT / 2.]],
+            1.6,
+            ACCENT,
+        );
+    }
+    for (i, replica) in replicas.iter().enumerate() {
+        let y = NODE_HEIGHT / 2. + i as f32 * (NODE_HEIGHT + NODE_GAP);
+        let (_, color) = replica_link(replica.stats.as_ref());
+        shape = shape
+            .stroke([[mid, y], [width - 2., y]], 1.6, color)
+            .stroke(
+                [[width - 7., y - 4.], [width - 2., y], [width - 7., y + 4.]],
+                1.6,
+                color,
+            );
+    }
+    canvas(shape).a11y_hidden().size(width, height)
+}
+
+fn cluster_graph(s: &State, narrow: bool) -> El {
+    let nodes = &s.stats.primaries;
+    let count = nodes.iter().map(|p| p.replicas.len()).sum::<usize>();
+    let padding = if narrow { 10. } else { 18. };
+    let bridge = if narrow { 28. } else { 88. };
+    let heading = row()
+        .w_full()
+        .h(40.)
+        .px(padding)
+        .items_center()
+        .child(bold("Replication", 13., FG))
+        .child(spacer())
+        .child(label(
+            format!(
+                "{} {} · {count} {}",
+                nodes.len(),
+                if nodes.len() == 1 {
+                    "primary"
+                } else {
+                    "primaries"
+                },
+                if count == 1 { "replica" } else { "replicas" }
+            ),
+            12.,
+            MUTED,
+        ));
+    let mut graph = col()
+        .key("cluster-graph")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .px(padding)
+        .pb(12.)
+        .gap(NODE_GAP)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    for primary in nodes {
+        let height = primary.replicas.len().max(1) as f32 * (NODE_HEIGHT + NODE_GAP) - NODE_GAP;
+        let mut branch =
+            row()
+                .w_full()
+                .h(height)
+                .items_center()
+                .child(col().w(0.).grow(1.).min_w(0.).child(node_card(
+                    &primary.address,
+                    Some(&primary.stats),
+                    Some(primary.slots),
+                    narrow,
+                )));
+        let mut followers = col().w(0.).min_w(0.).grow(1.).gap(NODE_GAP);
+        if primary.replicas.is_empty() {
+            branch = branch.child(el().w(bridge));
+            followers = followers.child(label("No replicas reported", 12., MUTED).wrap());
+        } else {
+            branch = branch.child(replication_links(&primary.replicas, bridge, height));
+            for replica in &primary.replicas {
+                followers = followers.child(node_card(
+                    &replica.address,
+                    replica.stats.as_ref(),
+                    None,
+                    narrow,
+                ));
+            }
+        }
+        graph = graph.child(branch.child(followers));
+    }
+    col()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .child(heading)
+        .child(graph)
+}
+
 pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
+    let stats = overview_stats(s);
+    let narrow = compact() || cx.window_width() - s.width() < 660.;
     let filter = input("info-filter", &s.tools.filter, "Filter server info", |s| {
         &mut s.tools.filter
     })
@@ -1093,24 +1318,66 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         .items_center()
         .gap(12.)
         .fill(PANEL)
-        .border_sides([0., 0., 1., 0.], LINE)
-        .child(bold("Overview", 15., FG).role("heading").level(1))
-        .child(mono(format!("db{}", s.db), 12., MUTED));
-    if !s.stats.version.is_empty() && !compact() {
-        header = header.child(label(format!("Redis {}", s.stats.version), 12., MUTED))
+        .border_sides([0., 0., 1., 0.], LINE);
+    if let Some(address) = &s.tools.node {
+        let key = format!("node-{address}");
+        header = header
+            .child(
+                interactive(
+                    row()
+                        .key("cluster-back")
+                        .role("button")
+                        .label("Back to cluster")
+                        .h(36.)
+                        .items_center()
+                        .gap(4.)
+                        .radius(4.)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.tools.select_node(None);
+                            tx.focus(key.clone(), tx.focus_visible());
+                            tx.scroll_into_view(key.clone());
+                        }),
+                )
+                .child(glyph(&LEFT, ACCENT))
+                .child(bold("Cluster", 13., ACCENT)),
+            )
+            .child(
+                mono(address, 13., FG)
+                    .role("heading")
+                    .level(1)
+                    .truncate_middle()
+                    .min_w(0.),
+            );
+    } else if !stats.primaries.is_empty() {
+        header = header.child(bold("Primary totals", 15., FG).role("heading").level(1));
+    } else {
+        header = header
+            .child(bold("Overview", 15., FG).role("heading").level(1))
+            .child(mono(format!("db{}", s.db), 12., MUTED));
+    }
+    if !stats.version.is_empty() && !narrow {
+        header = header.child(label(format!("Redis {}", stats.version), 12., MUTED))
     }
     header = header.child(spacer());
     if let Some((_, i)) = s.tools.cursor
-        && let Some(sample) = s.tools.samples.get(i)
+        && let Some(sample) = s.tools.history_samples().get(i)
     {
-        let memory = if compact() || sample.memory.is_empty() {
+        let memory = if narrow || sample.memory.is_empty() {
             String::new()
         } else {
             format!("   ·   {} bytes", sample.values[1])
         };
         header = header.child(
             mono(
-                format!("{}{}", sample.time.format("%b %d  %H:%M:%S"), memory),
+                format!(
+                    "{}{}",
+                    sample.time.format(if narrow {
+                        "%H:%M:%S"
+                    } else {
+                        "%b %d  %H:%M:%S"
+                    }),
+                    memory
+                ),
                 12.,
                 ACCENT,
             )
@@ -1120,7 +1387,7 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         header = header
             .child(el().size(6., 6.).radius(3.).fill(GREEN))
             .child(label(
-                if compact() {
+                if narrow {
                     "Live · 3s"
                 } else {
                     "Updates every 3 seconds"
@@ -1135,11 +1402,21 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
         .fill(BG)
         .child(header)
         .child(metrics(s, cx));
-    if s.stats.info.is_empty() {
-        return body.child(col().w_full().padding(18.).items_start().gap(12.)
+    if !stats.primaries.is_empty() {
+        return body.child(cluster_graph(s, narrow));
+    }
+    if stats.info.is_empty() {
+        let mut fallback = col().w_full().padding(18.).items_start().gap(12.)
             .child(bold("Database activity",14.,FG))
-            .child(label("The server did not return INFO. Key counts use DBSIZE and continue to update while this view is open.",13.,MUTED).wrap())
-            .child(label(format!("{} keys loaded in the browser",s.browser.len()),13.,FG)));
+            .child(label("The server did not return INFO. Key counts use DBSIZE and continue to update while this view is open.",13.,MUTED).wrap());
+        if s.tools.node.is_none() {
+            fallback = fallback.child(label(
+                format!("{} keys loaded in the browser", s.browser.len()),
+                13.,
+                FG,
+            ));
+        }
+        return body.child(fallback);
     }
     body.child(
         row()
@@ -1149,7 +1426,19 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
             .items_center()
             .gap(12.)
             .fill(PANEL)
-            .child(bold("Server info", 13., FG))
+            .child(bold(
+                if let Some(address) = &s.tools.node {
+                    if s.stats.primaries.iter().any(|p| &p.address == address) {
+                        "Primary info"
+                    } else {
+                        "Replica info"
+                    }
+                } else {
+                    "Server info"
+                },
+                13.,
+                FG,
+            ))
             .child(if compact() {
                 col().w(0.).grow(1.).child(filter)
             } else {
@@ -1158,7 +1447,10 @@ pub fn overview(s: &State, cx: &mut Cx<State>) -> El {
                     .child(spacer())
                     .child(col().w(220.).child(filter))
             })
-            .child(action("Copy INFO", |s, tx| copy_text(tx, &s.stats.info))),
+            .child(
+                action("Copy INFO", |s, tx| copy_text(tx, &overview_stats(s).info))
+                    .key("copy-info"),
+            ),
     )
     .child(info_table(s))
 }
@@ -1195,6 +1487,127 @@ pub fn preview_metrics(s: &mut State, hover: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cluster_stats() -> Stats {
+        Stats {
+            cluster: true,
+            size: 30,
+            memory: "300B".into(),
+            primaries: [("a:7000", 10), ("b:7001", 20)]
+                .into_iter()
+                .map(|(address, size)| PrimaryStats {
+                    address: address.into(),
+                    slots: 8192,
+                    replicas: vec![ReplicaStats {
+                        address: format!("replica-{address}"),
+                        stats: Some(Stats {
+                            size: size - 1,
+                            info: format!("# Replication\r\nmaster_link_status:up\r\nmaster_port:{}\r\nused_memory:99\r\n",address.split_once(':').unwrap().1),
+                            ..Default::default()
+                        }),
+                    }],
+                    stats: Stats {
+                        size,
+                        memory: format!("{}B", size * 10),
+                        info: format!(
+                            "# Server\r\nnode:{address}\r\n# Memory\r\nused_memory:{}\r\n",
+                            size * 10
+                        ),
+                        ..Default::default()
+                    },
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn cluster_overview() -> State {
+        let mut current = Session {
+            page: Page::Overview,
+            url: "redis://cluster".into(),
+            cluster: true,
+            stats: cluster_stats(),
+            ..Default::default()
+        };
+        current.tools.sample(&current.stats);
+        State {
+            current,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cluster_overview_scopes_charts_and_copy_to_each_primary_and_replica() {
+        let state = cluster_overview();
+        let mut rt =
+            rune::Runtime::new(state, crate::view, (1170., 740.), rune::Env::new(true, 1.));
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.);
+        rt.frame(0.016);
+        let click = |rt: &mut rune::Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.016);
+            rt.frame(0.016);
+        };
+        assert!(rt.find("server-info").is_none());
+        assert_eq!(rt.state.tools.history_samples()[0].values, [30, 300, 0, 0]);
+        for (address, stats) in cluster_stats().nodes() {
+            let stats = stats.unwrap();
+            click(&mut rt, &format!("node-{address}"));
+            assert!(rt.find("server-info").is_some());
+            assert_eq!(rt.state.tools.history_samples()[0].values[0], stats.size);
+            rt.state.tools.filter.replace_text("used_memory");
+            rt.frame(0.016);
+            click(&mut rt, "copy-info");
+            assert_eq!(clipboard.text().unwrap().as_str(), stats.info);
+            click(&mut rt, "cluster-back");
+            assert!(rt.state.tools.filter.text.is_empty());
+            assert!(rt.find("server-info").is_none());
+            assert_eq!(overview_stats(&rt.state).size, 30);
+        }
+    }
+
+    #[test]
+    fn unavailable_replica_does_not_replace_primary_totals_or_show_stale_info() {
+        let mut state = cluster_overview();
+        state.tools.select_node(Some("replica-a:7000".into()));
+        assert_eq!(overview_stats(&state).size, 9);
+        let replica = &mut state.stats.primaries[0].replicas[0];
+        assert_eq!(replica_link(replica.stats.as_ref()).0, "Link up");
+        let stats = replica.stats.as_mut().unwrap();
+        stats.info = "master_link_status:down\r\n".into();
+        assert_eq!(replica_link(Some(stats)).0, "Link down");
+        stats.info.push_str("master_sync_in_progress:1\r\n");
+        assert_eq!(replica_link(Some(stats)).0, "Syncing");
+        replica.stats = None;
+        assert_eq!(replica_link(None).0, "Unavailable");
+        state.current.tools.sample(&state.current.stats);
+        assert!(state.tools.node.is_none());
+        assert_eq!(overview_stats(&state).size, 30);
+        assert_eq!(state.tools.history_samples()[1].values[1], 300);
+    }
+
+    #[test]
+    fn primary_history_follows_the_endpoint_and_resets_on_removal() {
+        let mut state = cluster_overview();
+        state.tools.select_node(Some("a:7000".into()));
+        state.stats.primaries.reverse();
+        state.stats.primaries[1].stats.size += 1;
+        state.current.tools.sample(&state.current.stats);
+        assert_eq!(overview_stats(&state).size, 11);
+        assert_eq!(state.tools.history_samples()[0].values[0], 10);
+        assert_eq!(state.tools.history_samples()[1].values[0], 11);
+        state.tools.cursor = Some((HistorySource::Keyboard, 1));
+        state.stats.primaries.pop();
+        state.current.tools.sample(&state.current.stats);
+        assert!(state.tools.node.is_none());
+        assert!(state.tools.cursor.is_none());
+        assert!(!state.tools.node_samples.contains_key("a:7000"));
+        assert_eq!(state.tools.history_samples().len(), 3);
+    }
 
     #[test]
     fn info_drag_copies_cells_in_table_order() {

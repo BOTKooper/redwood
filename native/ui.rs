@@ -265,7 +265,6 @@ pub fn type_icon(kind: &str) -> El {
         tint(kind),
     )
 }
-#[cfg(not(target_arch = "wasm32"))]
 glyph!(
     PENCIL,
     "M4 16L16 4Q18 2 20 4Q22 6 20 8L8 20L3 21Z M14 6L18 10"

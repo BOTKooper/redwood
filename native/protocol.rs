@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub enum Request {
     Stats,
+    Overview,
     Scan {
         pattern: String,
         cursor: u64,
@@ -55,7 +56,61 @@ pub struct Stats {
     pub ops: u64,
     pub info: String,
     pub databases: Vec<(i64, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub primaries: Vec<PrimaryStats>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PrimaryStats {
+    pub address: String,
+    pub slots: usize,
+    pub stats: Stats,
+    #[serde(default)]
+    pub replicas: Vec<ReplicaStats>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ReplicaStats {
+    pub address: String,
+    pub stats: Option<Stats>,
+}
+
+impl Stats {
+    pub fn nodes(&self) -> impl Iterator<Item = (&str, Option<&Stats>)> {
+        self.primaries.iter().flat_map(|p| {
+            std::iter::once((p.address.as_str(), Some(&p.stats))).chain(
+                p.replicas
+                    .iter()
+                    .map(|r| (r.address.as_str(), r.stats.as_ref())),
+            )
+        })
+    }
+
+    pub fn info_field(&self, field: &str) -> Option<&str> {
+        self.info
+            .lines()
+            .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+    }
+
+    pub fn memory_bytes(&self) -> u64 {
+        if self.primaries.is_empty() {
+            self.info_field("used_memory")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default()
+        } else {
+            self.primaries.iter().map(|p| p.stats.memory_bytes()).sum()
+        }
+    }
+
+    pub fn has_info(&self) -> bool {
+        if self.primaries.is_empty() {
+            !self.info.is_empty()
+        } else {
+            self.primaries.iter().all(|p| !p.stats.info.is_empty())
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Key {
     pub name: String,

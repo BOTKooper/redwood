@@ -1,5 +1,6 @@
 import {installSessions} from "./session.js";
 import "./mobile.js";
+import {installProfiles} from "./profiles.js";
 // The canvas stays behind this region. Keep nodes and scroll momentum when
 // INFO refreshes, updating only the cells whose text actually changed.
 const info = document.createElement("section");
@@ -81,7 +82,7 @@ function updateInfo(rows) {
     while (body.rows.length > index) body.lastChild.remove();
 }
 
-// Tailnet HTTP has no async Clipboard API. Supply plain text to the browser's
+// Some browsers lack the async Clipboard API. Supply plain text to the browser's
 // user-initiated copy event without replacing the user's table selection.
 window.redwoodCopyText = text => {
     if (navigator.clipboard?.writeText) return false;
@@ -111,12 +112,11 @@ window.redwoodDownload = (name, data) => {
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 };
 try {
-    const response = await fetch("/profiles");
+    const [response, {default: init}] = await Promise.all([fetch("/profiles"), import("./app.js")]);
     if (!response?.ok) throw Error("This device cannot access this Redwood server.");
-    installSessions(response.headers.get("x-redwood-instance"));
-    const profiles = await response.text();
-    window.redwoodProfiles = () => profiles;
-    const {default: init} = await import("/app.js");
+    const instance = response.headers.get("x-redwood-instance");
+    installSessions(instance);
+    installProfiles(instance, await response.text());
     await init();
     status.remove();
 } catch (error) {

@@ -41,6 +41,7 @@ struct State {
     profiles: profiles::Profiles,
     sidebar_width: f32,
     servers_hidden: bool,
+    show_raw_bytes: bool,
     mobile_picker: bool,
     current: Session,
     parked: Vec<Session>,
@@ -141,17 +142,28 @@ impl State {
             self.show_detail = true;
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
     fn edit_active(&mut self) {
+        if let Some(active) = self.active_profile.clone() {
+            self.edit_profile(&active)
+        }
+    }
+    fn edit_profile(&mut self, entry: &profiles::Profile) {
         if self.busy {
             return;
         }
-        if let Some(active) = self.active_profile.clone() {
-            let index = self.profiles.saved.iter().position(|p| p == &active);
+        let index = self.profiles.saved.iter().position(|p| p == entry);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
             self.profile(index);
             if index.is_none() {
-                self.profiles.load(&active, None)
+                self.profiles.load(entry, None)
             }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(i) = index {
+            self.profile(Some(i))
+        } else {
+            self.error = Some("This connection changed. Reload Redwood.".into());
         }
     }
     fn previous_page(&self) -> Page {
@@ -375,7 +387,6 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
     {
         name = name.child(label("Opening…", 11., ACCENT));
     }
-    #[cfg(not(target_arch = "wasm32"))]
     let edit = p.clone();
     let mut line = interactive(
         row()
@@ -421,33 +432,18 @@ fn server_row(s: &State, p: &profiles::Profile, index: usize) -> El {
     )
     .hover(Color::WHITE.alpha(if active { 0.04 } else { 0.055 }))
     .child(name);
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        line = line.child(
-            icon_button_without_hint(
-                &PENCIL,
-                &format!("Connection settings for {}", p.name),
-                move |s| {
-                    if s.busy {
-                        return;
-                    }
-                    if active {
-                        s.edit_active()
-                    } else if s.profiles.saved.get(index) == Some(&edit) {
-                        s.profile(Some(index))
-                    } else {
-                        s.profile(None);
-                        s.profiles.load(&edit, None)
-                    }
-                },
-            )
-            .key(if active {
-                "edit-active".to_string()
-            } else {
-                format!("edit-profile-{index}")
-            }),
-        );
-    }
+    line = line.child(
+        icon_button_without_hint(
+            &PENCIL,
+            &format!("Connection settings for {}", p.name),
+            move |s| s.edit_profile(&edit),
+        )
+        .key(if active {
+            "edit-active".to_string()
+        } else {
+            format!("edit-profile-{index}")
+        }),
+    );
     if active {
         line = line.child(
             icon_button_without_hint(
@@ -490,17 +486,14 @@ fn connections(s: &State) -> El {
         header = header
             .child(glyph(&SERVER, GREEN))
             .child(bold(&s.name, 13., FG).truncate_middle().grow(1.).min_w(0.));
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            header = header.child(
-                icon_button_without_hint(
-                    &PENCIL,
-                    &format!("Connection settings for {}", s.name),
-                    State::edit_active,
-                )
-                .key("edit-active"),
-            );
-        }
+        header = header.child(
+            icon_button_without_hint(
+                &PENCIL,
+                &format!("Connection settings for {}", s.name),
+                State::edit_active,
+            )
+            .key("edit-active"),
+        );
         header = header.child(
             icon_button_without_hint(&UNPLUG, "Disconnect", State::disconnect).key("disconnect"),
         );
@@ -512,15 +505,12 @@ fn connections(s: &State) -> El {
         if count > 0 {
             header = header.child(label(format!("{count} open"), 11.5, MUTED))
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            header = header.child(
-                icon_btn(&ADD, &shortcut_hint("New connection", 'N'), |s| {
-                    s.profile(None)
-                })
-                .key("new-connection"),
-            );
-        }
+        header = header.child(
+            icon_btn(&ADD, &shortcut_hint("New connection", 'N'), |s| {
+                s.profile(None)
+            })
+            .key("new-connection"),
+        );
     }
     rail = rail.child(header);
     if !connected || !s.servers_hidden || compact() {
@@ -745,6 +735,9 @@ fn status(s: &State) -> El {
         bar = bar.child(label("Waiting for Redis…", 11.5, ACCENT))
     }
     if !s.stats.version.is_empty() {
+        if s.cluster && s.page == Page::Overview {
+            bar = bar.child(label("Primary totals", 11.5, FG));
+        }
         bar = bar.child(label(
             format!(
                 "{} clients      {} ops/s      {} memory      Redis {}",
@@ -968,7 +961,6 @@ fn shortcut(s: &mut State, e: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
     if s.batch.is_some() {
         return true;
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if e.is_command('n') {
         s.profile(None);
         return true;
@@ -1093,7 +1085,10 @@ fn main() {
         min_size: Some((1080., 640.)),
         setup: Some(|s: &mut State, wake| {
             #[cfg(target_arch = "wasm32")]
-            mobile::setup(wake.clone());
+            {
+                mobile::setup(wake.clone());
+                profiles::setup(wake.clone());
+            }
             s.worker = Some(session::Worker::spawn(wake))
         }),
         poll: Some(State::poll),

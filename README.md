@@ -33,9 +33,9 @@ The archive includes a launcher and icon. For the launcher, make sure `~/.local/
 
 On Wayland, Redwood keeps server-side decorations when the compositor provides them. Otherwise it draws window controls in the toolbar using the desktop button layout. To override the automatic choice, launch with `RUNE_LINUX_FRAME=1` for integrated controls or `RUNE_LINUX_FRAME=0` for the native or toolkit frame.
 
-## Experimental browser mode
+## Browser mode
 
-This branch builds one executable with two launch modes. Run the following from the project directory with Rust, Python 3 and the platform build tools installed. The build script installs the matching wasm-bindgen CLI under the Cargo target directory if needed.
+Build one executable for desktop and server use. Run the following from the project directory with Rust, Python 3 and the platform build tools installed. The build script installs the matching wasm-bindgen CLI under the Cargo target directory if needed.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -45,9 +45,21 @@ scripts/build-web.sh
 - `target/dual/release/redwood` opens the desktop app. It has no web listener.
 - `target/dual/release/redwood --serve` runs the server on `127.0.0.1:8080` without opening a window. Open http://127.0.0.1:8080/ and stop the process with Ctrl+C.
 
-For temporary remote access, run `target/dual/release/redwood --serve "$(tailscale ip -4):8080"` on the host and open the printed URL. The server checks the peer's Tailscale user against the host's owner on each request. Use a user-owned device with the Tailscale CLI installed. The HTTP connection travels inside Tailscale. No proxy or public listener is needed.
+Choose **Add connection** or the **+** beside Connections. Paste a Redis URL, optionally enter an SSH host, then choose **Save & connect**. The server connects to Redis, so use an address it can reach. Use `rediss://` for direct TLS. New connections start read-only. The pencil opens settings to rename a connection, replace or forget its password, change access, or remove it. Saving a change or removing a connection closes its open sessions across tabs. Other connections stay open.
 
-Server mode skips the desktop credential store. By default it loads the desktop profile list at startup. On Linux an existing `~/.config/redwood/connections.json` takes precedence over a custom `XDG_CONFIG_HOME`, just as on desktop. To supply a separate list of connections and password files, point `REDWOOD_SERVER_PROFILES` at a JSON file like this one.
+Set the bind host and port independently. For example, to listen on every IPv4 interface on port 9000, run
+
+```sh
+target/dual/release/redwood --serve --host 0.0.0.0 --port 9000
+```
+
+**Redwood serves HTTP without authentication.** Anyone who can reach the listener can add destinations, edit shared connections, turn off read-only mode and run commands with saved credentials. For shared deployments, restrict access upstream and use Redis ACLs for permissions. An HTTPS proxy must forward the original Host and support WebSocket upgrades.
+
+### Server storage
+
+No configuration file is required. On first use, the server starts with the desktop connection list, if present, and skips the desktop credential store. Its first save creates `server-connections.json` beside the desktop file. On Linux an existing `~/.config/redwood/connections.json` takes precedence over a custom `XDG_CONFIG_HOME`. Web edits leave desktop settings alone.
+
+Set `REDWOOD_SERVER_PROFILES` to choose a separate JSON file, including a new path on a persistent volume. The server reads and writes this file directly. Passwords entered in the browser are saved in plaintext in the server file with permissions `0600`. The editor never retrieves saved passwords. To keep a password in an external secret file instead, use an absolute `password_file` path.
 
 ```json
 [
@@ -56,13 +68,11 @@ Server mode skips the desktop credential store. By default it loads the desktop 
 ]
 ```
 
-Restrict password files to the server user. Redwood reads them when connecting and strips trailing line endings. Restart to reload profile definitions. Each browser tab has its own sessions and drafts. Reloading discards unsaved edits.
-
-This is a single-user experiment. Local processes on the server can reach a loopback listener. Anyone granted access can use all configured profiles, including console commands and writes on writable profiles. Use Redis ACLs for enforcement.
+Redwood reads external passwords at connection time and strips trailing line endings. Replacing or forgetting one leaves the external file untouched. Browser edits take effect immediately. Restart the server after manually changing the JSON file. Reload other tabs to see the updated list. Reloading discards unsaved drafts.
 
 The browser runs the same Rune views compiled to WebAssembly. A WebSocket per connection sends Redis operations to the existing native worker. The server resolves profile handles, reads credentials and owns Redis sockets and SSH tunnels. Export downloads a file through the browser. Large values travel in full as JSON messages, and formatting runs on the browser thread.
 
-The web assets are embedded at build time. The dual build lives under `target/dual` so regular desktop builds leave it intact. To package it locally, run `CARGO_TARGET_DIR=target/dual scripts/linux.sh` on Linux or `CARGO_TARGET_DIR=target/dual scripts/bundle.sh release` on macOS. Published packages remain desktop-only. To check a built executable with Node.js, run `REDWOOD_TEST_BINARY=target/dual/release/redwood node --test tests/*.test.mjs`.
+The web assets are embedded at build time. The dual build lives under `target/dual` so regular desktop builds leave it intact. To package it locally, run `CARGO_TARGET_DIR=target/dual scripts/linux.sh` on Linux or `CARGO_TARGET_DIR=target/dual scripts/bundle.sh release` on macOS. Published packages remain desktop-only. To check a built executable with Node.js, run `REDWOOD_TEST_BINARY=target/dual/release/redwood node --test tests/*.test.mjs`. For the mobile and desktop connection editor tests, install `playwright-core` with Chromium and run `tests/connections.test.cjs` with the same binary and `REDWOOD_AUTH_TEST_URL` set to a password-protected disposable Redis on 127.0.0.1.
 
 Below 800 CSS pixels, the web client shows one pane at a time. Tap the connection name to switch servers or databases. The key tree, collection rows and console history use browser scrolling at this width. Server info uses a native HTML table at every browser width. The key tree mounts only a window of rows around the viewport.
 
@@ -145,6 +155,7 @@ For Redis Cluster, connect to a seed on db0. The client uses INFO and CLUSTER SL
 - Strings, hashes, sets, sorted sets, lists and streams have native views. Formatting JSON edits a draft. Saving a string keeps its TTL. Rename refuses to overwrite a destination. Key deletion and entry removal require confirmation. When editing an existing string, hash field, list entry or sorted-set score, Redwood checks that the original value still matches before applying the edit.
 - The editor represents binary data as `hex:00ff`. Prefix literal values starting with `hex:` or `text:` with `text:`. Redwood fetches the complete string into memory. Above 32 KiB, scroll through the document, search, jump to a byte offset or choose **Edit** for a full draft. Formatting is a preview until you edit and save. Saving from the formatted view writes the formatted JSON. **Export** writes the original string bytes, excluding unsaved edits. Very large documents, especially binary values and formatted JSON, can use several times their Redis size in memory.
 - The console supports Tab completion for commands and loaded keys. Quote arguments containing spaces. Recognized destructive commands ask for confirmation. Other commands, including scripts, execute on Return. Each command gets a fresh connection to the selected database, so transactions and subscriptions do not span commands. History is held in memory. Long replies have a shortened preview and Copy takes up to 256 KiB.
+- For Redis Cluster, **Overview** draws an arrow from each primary to each replica reported by `CLUSTER SLOTS`. Select either node for its charts and server info. **Copy INFO** copies only that node’s response. Choose **Cluster** to return to the graph. Totals include primaries only. Redwood queries replicas for diagnostics while Overview is open. An unavailable replica does not prevent browsing the cluster.
 - In **Overview**, drag across Server info cells and copy to paste tab-separated rows into a spreadsheet. **Copy INFO** copies the full raw response, even when the table is filtered.
 - Overview samples server metrics every three seconds while visible. Hover over any chart to inspect all four readings at that local time. Move away to resume live values. TTL countdowns are local estimates. Reload to see changes made by another client.
 

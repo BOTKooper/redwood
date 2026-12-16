@@ -515,11 +515,20 @@ fn ttl(seconds: i64) -> String {
         -1 => "No expiry".into(),
         -3 => "TTL unavailable".into(),
         ..=-2 => "Expired".into(),
-        0..=59 => format!("{seconds}s left"),
-        60..=3599 => format!("{}m {}s left", seconds / 60, seconds % 60),
-        3600..=86399 => format!("{}h {}m left", seconds / 3600, seconds / 60 % 60),
-        _ => format!("{}d {}h left", seconds / 86400, seconds / 3600 % 24),
+        0..=3599 => format!("{:02}m {:02}s left", seconds / 60, seconds % 60),
+        3600..=86399 => format!("{:02}h {:02}m left", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{:02}d {:02}h left", seconds / 86400, seconds / 3600 % 24),
     }
+}
+
+fn ttl_label(seconds: i64) -> El {
+    if seconds < 0 {
+        return label(ttl(seconds), 12., MUTED);
+    }
+    // Reserve room for the widest unit pair so Set TTL stays put at rollovers.
+    label(ttl(seconds), 12., FG)
+        .font_features([(*b"tnum", 1)])
+        .min_w(80.)
 }
 
 fn separator() -> El {
@@ -564,10 +573,58 @@ pub fn opening(key: &str, kind: &str, slow: bool) -> El {
         .child(heading().child(key_line(key, kind)).child(meta))
 }
 
-fn header(i: &Inspector, read_only: bool) -> El {
+fn si_bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["kB", "MB", "GB", "TB", "PB", "EB"] {
+        // Promote a rounded 1000 to the next unit.
+        if value < 999.995 {
+            break;
+        }
+        value /= 1000.;
+        unit = next;
+    }
+    format!("{} {unit}", (value * 100.).round() / 100.)
+}
+
+fn value_size(d: &Detail, raw: bool) -> El {
+    let n = d.len;
+    if d.kind != "string" {
+        let unit = match (d.kind.as_str(), n) {
+            ("hash", 1) => "field",
+            ("hash", _) => "fields",
+            (_, 1) => "entry",
+            _ => "entries",
+        };
+        return label(format!("{n} {unit}"), 12., MUTED);
+    }
+    let (size, hint) = if raw {
+        let unit = if n == 1 { "byte" } else { "bytes" };
+        (format!("{n} {unit}"), "Show size in SI units")
+    } else {
+        (si_bytes(n), "Show exact byte count")
+    };
+    interactive(
+        row()
+            .key("value-size")
+            .role("button")
+            .label(&size)
+            .help(hint)
+            .h(26.)
+            .px(5.)
+            .mx(-5.)
+            .radius(4.)
+            .center()
+            .on_press(|s: &mut State| s.show_raw_bytes = !s.show_raw_bytes),
+    )
+    .child(label(size, 12., MUTED))
+}
+
+fn header(s: &State) -> El {
+    let i = &s.inspector;
     let d = &i.detail;
     let browse = i.mode == Mode::Browse && !i.dirty();
-    let editable = browse && !read_only;
+    let editable = browse && !s.read_only;
     let mut line = key_line(&d.key, &d.kind).child(copy(i, "Copy key"));
     let mut actions = row().w_full().items_center().h(36.).gap(8.);
     if editable && compact() {
@@ -581,24 +638,16 @@ fn header(i: &Inspector, read_only: bool) -> El {
             .child(separator())
             .child(action("Delete", RED, open(Mode::Delete)).key("delete-key"));
     }
-    let unit = match (d.kind.as_str(), d.len) {
-        ("string", 1) => "byte",
-        ("string", _) => "bytes",
-        ("hash", 1) => "field",
-        ("hash", _) => "fields",
-        (_, 1) => "entry",
-        _ => "entries",
-    };
     let mut meta = row()
         .items_center()
         .w_full()
         .h(26.)
-        .gap(10.)
+        .gap(if compact() { 5. } else { 10. })
         .child(bold(&d.kind, 12., tint(&d.kind)))
         .child(separator())
-        .child(label(format!("{} {unit}", d.len), 12., MUTED))
+        .child(value_size(d, s.show_raw_bytes))
         .child(separator())
-        .child(label(ttl(d.ttl), 12., if d.ttl >= 0 { FG } else { MUTED }));
+        .child(ttl_label(d.ttl));
     if editable && compact() {
         actions = actions
             .child(spacer())
@@ -1777,7 +1826,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             MUTED,
         ));
     }
-    pane = pane.child(header(i, s.read_only));
+    pane = pane.child(header(s));
     pane.child(match i.mode {
         Mode::Rename | Mode::Expire => metadata_form(i)
             .padding(18.)
@@ -2254,6 +2303,108 @@ mod tests {
         i.begin(Mode::Browse);
         assert!(!i.dirty());
         assert_eq!(i.value.text, "before");
+    }
+
+    #[test]
+    fn string_sizes_use_decimal_units() {
+        assert_eq!(si_bytes(0), "0 B");
+        assert_eq!(si_bytes(999), "999 B");
+        assert_eq!(si_bytes(1_000), "1 kB");
+        assert_eq!(si_bytes(1_536), "1.54 kB");
+        assert_eq!(si_bytes(999_999), "1 MB");
+        assert_eq!(si_bytes(1_250_000), "1.25 MB");
+    }
+
+    #[test]
+    fn byte_toggle_works_read_only_and_survives_key_changes() {
+        let mut state = State {
+            current: Session {
+                read_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.inspector.load(Detail {
+            kind: "string".into(),
+            len: 1_536,
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _| header(s),
+            (420., 100.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        let size = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("value-size"))
+                .and_then(|e| e.label)
+                .unwrap()
+        };
+        rt.frame(0.);
+        assert_eq!(size(&rt), "1.54 kB");
+        rt.click("value-size");
+        assert_eq!(size(&rt), "1536 bytes");
+        rt.state.inspector.load(Detail {
+            key: "next".into(),
+            kind: "string".into(),
+            len: 1,
+            ..Default::default()
+        });
+        rt.invalidate();
+        rt.frame(0.);
+        assert_eq!(size(&rt), "1 byte");
+        rt.click("value-size");
+        assert_eq!(size(&rt), "1 B");
+        rt.state.inspector.detail.kind = "hash".into();
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("value-size").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 field"))
+        );
+    }
+
+    #[test]
+    fn countdown_digits_and_set_ttl_stay_aligned() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                col()
+                    .child(header(s))
+                    // Measure the text separately from the space reserved for unit changes.
+                    .child(row().child(ttl_label(s.inspector.detail.ttl).min_w(0.).key("digits")))
+            },
+            (690., 180.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        let mut positions = |seconds| {
+            rt.state.inspector.detail.ttl = seconds;
+            rt.invalidate();
+            rt.frame(0.);
+            let button = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some("Set TTL"))
+                .unwrap();
+            (rt.find("digits").unwrap().0, button.rect[0])
+        };
+        let initial = positions(3599);
+        for seconds in [3591, 3590, 3589, 600, 599, 60, 59, 10, 9, 0] {
+            assert_eq!(positions(seconds), initial, "{}", ttl(seconds));
+        }
+        for seconds in [3600, 86399, 86400] {
+            assert_eq!(positions(seconds).1, initial.1, "{}", ttl(seconds));
+        }
     }
 
     #[test]
