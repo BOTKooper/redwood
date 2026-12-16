@@ -34,7 +34,7 @@ fn address(client: &Client) -> (&str, u16) {
     }
 }
 
-fn primary(client: &Client, host: &str, port: u16) -> Result<Node> {
+fn cluster_node(client: &Client, host: &str, port: u16) -> Result<Node> {
     let mut info = client.get_connection_info().clone();
     match &mut info.addr {
         ConnectionAddr::Tcp(h, p)
@@ -43,7 +43,7 @@ fn primary(client: &Client, host: &str, port: u16) -> Result<Node> {
         } => {
             ensure!(
                 host != "?" && port != 0,
-                "Cluster advertised an unreachable primary"
+                "Cluster advertised an unreachable node"
             );
             if !host.is_empty() {
                 *h = host.to_owned()
@@ -58,8 +58,47 @@ fn primary(client: &Client, host: &str, port: u16) -> Result<Node> {
     })
 }
 
+fn advertised_node(client: &Client, fields: &[Value]) -> Result<Node> {
+    let [host, port, ..] = fields else {
+        bail!("Malformed Redis node address")
+    };
+    let host: Option<String> = from_redis_value(host)?;
+    cluster_node(
+        client,
+        host.as_deref().unwrap_or_default(),
+        from_redis_value(port)?,
+    )
+}
+
+fn endpoint(node: &Node) -> String {
+    let (host, port) = address(&node.client);
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+// Replica sockets are for diagnostics only. A replica can be unreachable from
+// Redwood even when it is healthy on the cluster's private network.
+fn replica_stats(node: &mut Node) -> Result<Stats> {
+    if node.conn.is_none() {
+        let timeout = Duration::from_millis(800);
+        let conn = node.client.get_connection_with_timeout(timeout)?;
+        conn.set_read_timeout(Some(timeout))?;
+        conn.set_write_timeout(Some(timeout))?;
+        node.conn = Some(conn);
+    }
+    let result = stats(node.connection()?);
+    if result.is_err() {
+        node.conn = None;
+    }
+    result
+}
+
 pub(super) struct Cluster {
     nodes: Vec<Node>,
+    replicas: Vec<Vec<Node>>,
     owners: Vec<usize>,
     // Never squeeze a Redis cursor into the low bits of a synthetic cursor.
     // The browser keeps one current traversal and a bounded opaque token.
@@ -73,32 +112,45 @@ impl Cluster {
             .arg("SLOTS")
             .query(con)
             .context("Cannot read Redis Cluster slot map")?;
+        Self::from_slots(client, ranges)
+    }
+
+    fn from_slots(client: &Client, ranges: Vec<Vec<Value>>) -> Result<Self> {
+        let mut replicas: Vec<Vec<Node>> = Vec::new();
         let mut nodes: Vec<Node> = Vec::new();
         let mut owners = vec![usize::MAX; SLOTS];
         for range in ranges {
-            let [start, end, Value::Array(primary_info), ..] = range.as_slice() else {
+            let [start, end, Value::Array(primary_info), followers @ ..] = range.as_slice() else {
                 bail!("Malformed Redis slot range")
-            };
-            let [host, port, ..] = primary_info.as_slice() else {
-                bail!("Malformed Redis primary address")
             };
             let start: usize = from_redis_value(start)?;
             let end: usize = from_redis_value(end)?;
             ensure!(start <= end && end < SLOTS, "Invalid Redis slot range");
-            let host: Option<String> = from_redis_value(host)?;
-            let node = primary(
-                client,
-                host.as_deref().unwrap_or_default(),
-                from_redis_value(port)?,
-            )?;
+            let node = advertised_node(client, primary_info)?;
             let idx = nodes
                 .iter()
                 .position(|n| address(&n.client) == address(&node.client))
                 .unwrap_or_else(|| {
                     nodes.push(node);
+                    replicas.push(Vec::new());
                     nodes.len() - 1
                 });
             owners[start..=end].fill(idx);
+            for follower in followers {
+                let Value::Array(fields) = follower else {
+                    continue;
+                };
+                let Ok(replica) = advertised_node(client, fields) else {
+                    continue;
+                };
+                // A primary can own several noncontiguous ranges.
+                if !replicas[idx]
+                    .iter()
+                    .any(|r| address(&r.client) == address(&replica.client))
+                {
+                    replicas[idx].push(replica);
+                }
+            }
         }
         ensure!(
             !owners.contains(&usize::MAX),
@@ -106,6 +158,7 @@ impl Cluster {
         );
         Ok(Self {
             nodes,
+            replicas,
             owners,
             token: 0,
             scan: None,
@@ -151,6 +204,16 @@ impl Cluster {
                 changed |= i != j;
             } else {
                 changed = true;
+            }
+        }
+        for replica in fresh.replicas.iter_mut().flatten() {
+            if let Some(old) = self
+                .replicas
+                .iter_mut()
+                .flatten()
+                .find(|r| address(&r.client) == address(&replica.client))
+            {
+                replica.conn = old.conn.take();
             }
         }
         fresh.token = self.token;
@@ -200,36 +263,51 @@ impl Cluster {
         })
     }
 
-    fn stats(&mut self) -> Result<Response> {
+    fn stats(&mut self, overview: bool) -> Result<Response> {
         let mut total = Stats {
             cluster: true,
             ..Default::default()
         };
-        let mut info = String::new();
-        let mut memory = 0u64;
-        for node in &mut self.nodes {
-            let Response::Stats(s) = node.run(&Request::Stats, None, false)? else {
+        let mut slots = vec![0; self.nodes.len()];
+        for &owner in &self.owners {
+            slots[owner] += 1;
+        }
+        for ((node, replicas), slots) in self.nodes.iter_mut().zip(&mut self.replicas).zip(slots) {
+            let Response::Stats(stats) = node.run(&Request::Stats, None, false)? else {
                 unreachable!()
             };
-            total.size += s.size;
-            total.clients += s.clients;
-            total.ops += s.ops;
-            if total.version.is_empty() {
-                total.version = s.version;
-            }
-            memory += s
-                .info
-                .lines()
-                .find_map(|line| line.strip_prefix("used_memory:")?.parse::<u64>().ok())
-                .unwrap_or_default();
-            let (host, port) = address(&node.client);
-            writeln!(info, "# Primary {host}:{port}\n{}", s.info)?;
+            total.size += stats.size;
+            total.clients += stats.clients;
+            total.ops += stats.ops;
+            let replicas = replicas
+                .iter_mut()
+                .map(|replica| ReplicaStats {
+                    address: endpoint(replica),
+                    stats: if overview {
+                        replica_stats(replica).ok()
+                    } else {
+                        None
+                    },
+                })
+                .collect();
+            total.primaries.push(PrimaryStats {
+                address: endpoint(node),
+                slots,
+                stats,
+                replicas,
+            });
         }
-        total.info = format!(
-            "# Cluster\r\ncluster_primaries:{}\r\nused_memory:{memory}\r\n{info}",
-            self.nodes.len()
-        );
-        total.memory = format!("{:.2}M", memory as f64 / 1048576.);
+        if let Some(first) = total.primaries.first()
+            && total
+                .primaries
+                .iter()
+                .all(|p| p.stats.version == first.stats.version)
+        {
+            total.version.clone_from(&first.stats.version);
+        }
+        if total.has_info() {
+            total.memory = format!("{:.2}M", total.memory_bytes() as f64 / 1048576.);
+        }
         total.databases = vec![(0, total.size)];
         Ok(Response::Stats(total))
     }
@@ -242,8 +320,12 @@ impl Cluster {
     ) -> Result<Response> {
         use Request::*;
         let mut index = match req {
-            Stats => {
-                return match self.stats() {
+            Stats | Overview => {
+                let overview = matches!(req, Overview);
+                if overview {
+                    self.refresh(seed)?;
+                }
+                return match self.stats(overview) {
                     Ok(stats) => Ok(stats),
                     Err(err)
                         if err
@@ -251,7 +333,7 @@ impl Cluster {
                             .is_some_and(|e| e.is_io_error()) =>
                     {
                         self.refresh(seed)?;
-                        self.stats()
+                        self.stats(overview)
                     }
                     Err(err) => Err(err),
                 };
@@ -335,7 +417,7 @@ impl Cluster {
                                     || rest.split(',').nth(1) == Some(host.as_str()))
                         });
                     ensure!(known, "Redirect target missing from cluster topology");
-                    return primary(&seed.client, &host, port)?.run(req, expected, ask);
+                    return cluster_node(&seed.client, &host, port)?.run(req, expected, ask);
                 }
             };
             if !ask {
@@ -352,14 +434,68 @@ mod tests {
     use Request::*;
 
     #[test]
+    fn slot_ranges_group_replicas_once_and_keep_them_out_of_routing() -> Result<()> {
+        let client = Client::open("redis://127.0.0.1:7000")?;
+        let node = |port| {
+            Value::Array(vec![
+                Value::BulkString(b"127.0.0.1".to_vec()),
+                Value::Int(port),
+            ])
+        };
+        let cluster = Cluster::from_slots(
+            &client,
+            vec![
+                vec![
+                    Value::Int(0),
+                    Value::Int(999),
+                    node(7000),
+                    node(7003),
+                    node(7004),
+                ],
+                vec![Value::Int(1000), Value::Int(1999), node(7001)],
+                vec![
+                    Value::Int(2000),
+                    Value::Int(16383),
+                    node(7000),
+                    node(7004),
+                    node(7003),
+                ],
+            ],
+        )?;
+        assert_eq!(cluster.nodes.len(), 2);
+        assert_eq!(
+            cluster.replicas[0].iter().map(endpoint).collect::<Vec<_>>(),
+            ["127.0.0.1:7003", "127.0.0.1:7004"]
+        );
+        assert!(cluster.replicas[1].is_empty());
+        assert_eq!(cluster.owners[999], 0);
+        assert_eq!(cluster.owners[1000], 1);
+        assert_eq!(cluster.owners[2000], 0);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires REDWOOD_CLUSTER_READ_URL and a cluster with test keys on each primary"]
     fn browse_cluster_read_only() -> Result<()> {
         let url = std::env::var("REDWOOD_CLUSTER_READ_URL")?;
         let mut db = Backend::connect(&url, 0)?;
         ensure!(db.is_cluster(), "Expected a cluster");
-        let Response::Stats(stats) = db.run(Stats)? else {
+        let Response::Stats(stats) = db.run(Overview)? else {
             unreachable!()
         };
+        assert!(stats.info.is_empty());
+        assert_eq!(
+            stats.primaries.len(),
+            db.cluster.as_ref().unwrap().nodes.len()
+        );
+        assert_eq!(
+            stats.primaries.iter().map(|p| p.slots).sum::<usize>(),
+            SLOTS
+        );
+        assert_eq!(
+            stats.primaries.iter().map(|p| p.stats.size).sum::<u64>(),
+            stats.size
+        );
         let mut cursor = 0;
         let mut keys = std::collections::HashSet::new();
         let mut visited = std::collections::HashSet::new();

@@ -222,7 +222,7 @@ pub fn icon_button_without_hint(
 ) -> El {
     interactive(
         row()
-            .size(27., 27.)
+            .size(if crate::compact() { 36. } else { 27. }, 27.)
             .center()
             .radius(6.)
             .role("button")
@@ -232,7 +232,9 @@ pub fn icon_button_without_hint(
     .child(glyph(i, MUTED))
 }
 
+glyph!(UP, "M5 16L12 9L19 16");
 glyph!(DOWN, "M5 9L12 16L19 9");
+glyph!(LEFT, "M15 5L8 12L15 19");
 glyph!(RIGHT, "M9 5L16 12L9 19");
 glyph!(ADD, "M5 12H19 M12 5V19");
 glyph!(TREE, "M5 4V19H11 M5 10H11 M11 7H20V13H11Z M11 16H20V22H11Z");
@@ -268,3 +270,18 @@ glyph!(
     "M4 16L16 4Q18 2 20 4Q22 6 20 8L8 20L3 21Z M14 6L18 10"
 );
 glyph!(MENU, "M3 5H21 M3 12H21 M3 19H21");
+
+pub fn copy_text(tx: &mut rune::Tx, value: impl AsRef<str>) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        #[wasm_bindgen::prelude::wasm_bindgen]
+        extern "C" {
+            #[wasm_bindgen(js_name=redwoodCopyText)]
+            fn copy(text: &str) -> bool;
+        }
+        if copy(value.as_ref()) {
+            return;
+        }
+    }
+    tx.copy(value.as_ref())
+}

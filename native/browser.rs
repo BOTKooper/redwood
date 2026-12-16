@@ -19,7 +19,7 @@ pub struct Browser {
     flat: bool,
     folded: HashSet<String>,
     before_filter: Option<HashSet<String>>,
-    scanned: Option<std::time::Instant>,
+    scanned: Option<web_time::Instant>,
     rows: Vec<Item>,
     version: u64,
 }
@@ -119,7 +119,7 @@ impl Browser {
     }
     pub fn merge(&mut self, keys: Vec<Key>, cursor: u64) {
         let first = self.scanned.is_none();
-        self.scanned = Some(std::time::Instant::now());
+        self.scanned = Some(web_time::Instant::now());
         if !self.append {
             self.clear_selection();
             self.keys.clear()
@@ -213,6 +213,9 @@ impl Browser {
         self.rebuild()
     }
 }
+fn key_height() -> f32 {
+    if compact() { 40. } else { 26. }
+}
 fn key_row(s: &State, i: usize) -> El {
     let b = &s.browser;
     let base = row()
@@ -220,7 +223,7 @@ fn key_row(s: &State, i: usize) -> El {
         .focusable(true)
         .keyboard_focus_only()
         .focus_ring(2., -2., ACCENT)
-        .h(26.)
+        .h(key_height())
         .w_full()
         .items_center()
         .gap(6.)
@@ -381,6 +384,26 @@ fn search(s: &mut State, tx: &mut rune::Tx) {
     tx.scroll_to_y(format!("keys-{}-{}", s.server_id, s.db), 0.);
     tx.scroll_to_y(format!("table-{}-{}", s.server_id, s.db), 0.);
 }
+#[cfg(target_arch = "wasm32")]
+pub fn mobile_action(s: &mut State, op: &str, n: usize, tx: &mut rune::Tx) {
+    match s.browser.rows.get(n) {
+        Some(Item::Entry(k, _)) if op == "key" => selection::tree_click(s, &k.clone(), tx),
+        Some(Item::Group(p, _, _)) if op == "folder" => selection::folder(s, &p.clone(), tx),
+        Some(Item::Group(p, _, _)) if op == "add" && !s.read_only => {
+            let name = if p.starts_with("text:") || p.starts_with("hex:") {
+                format!("text:{p}")
+            } else {
+                p.clone()
+            };
+            s.new_in(&name);
+            if s.error.is_none() {
+                tx.focus("new-key-name", false)
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn list(s: &State) -> El {
     let b = &s.browser;
     let mut keys = col()
@@ -423,7 +446,7 @@ pub fn list(s: &State) -> El {
                 .growth(rune::GrowthSpec::default())
                 .virtual_rows(
                     b.rows.len(),
-                    26.,
+                    key_height(),
                     |s: &State, i| match &s.browser.rows[i] {
                         Item::Group(p, _, _) => format!("g:{p}").into(),
                         Item::Entry(k, _) => format!("k:{k}").into(),
@@ -434,6 +457,41 @@ pub fn list(s: &State) -> El {
                     Item::Group(name, ..) | Item::Entry(name, ..) => name.as_str().into(),
                 })
                 .virtual_rows_version((s.server_id, s.db, b.version)),
+        );
+    }
+    #[cfg(target_arch = "wasm32")]
+    if compact() && !b.rows.is_empty() {
+        keys = mobile::cached(
+            "keys",
+            format!("{}:{}:{}", s.server_id, s.db, b.search.text),
+            format!("{}:{}:{:?}", b.version, s.read_only, b.selection.names),
+            || {
+                let rows: Vec<_> = b
+                    .rows
+                    .iter()
+                    .map(|item| match item {
+                        Item::Group(p, n, d) => (
+                            p[..p.len() - 1].rsplit(':').next().unwrap_or(""),
+                            *d,
+                            "folder",
+                            *n,
+                            !b.folded.contains(p),
+                        ),
+                        Item::Entry(k, d) => (
+                            if *d > 0 {
+                                display_key(k).rsplit(':').next().unwrap_or("")
+                            } else {
+                                k.as_str()
+                            },
+                            *d,
+                            b.keys[k].kind.as_str(),
+                            0,
+                            b.is_selected(k),
+                        ),
+                    })
+                    .collect();
+                (s.read_only, rows)
+            },
         );
     }
     let mut footer = row()
@@ -742,15 +800,8 @@ fn grid(s: &State) -> El {
             })
             .child(bold(title, 11.5, if selected { FG } else { MUTED }));
         if selected {
-            h = h.child(
-                rune::icon(&DOWN, 12.)
-                    .rotate(if b.descending {
-                        0.
-                    } else {
-                        std::f32::consts::PI
-                    })
-                    .color(MUTED),
-            )
+            // Rune's browser CPU renderer cannot draw rotated layers.
+            h = h.child(rune::icon(if b.descending { &DOWN } else { &UP }, 12.).color(MUTED))
         }
         head = head.child(if w == 0. { h.grow(1.) } else { h.w(w) })
     }
@@ -965,7 +1016,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             detail
         });
     let mut pane = col().w_full().h_full();
-    if !s.recent.is_empty() || s.opening_key().is_some() {
+    if (!s.recent.is_empty() || s.opening_key().is_some()) && !compact() {
         pane = pane.child(if s.batch.is_some() {
             tabs(s).inert()
         } else {

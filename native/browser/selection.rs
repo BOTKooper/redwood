@@ -10,7 +10,7 @@ enum Source {
 
 #[derive(Default)]
 pub(super) struct Selection {
-    names: HashSet<String>,
+    pub(super) names: HashSet<String>,
     anchor: Option<String>,
     current: Option<String>,
     source: Source,
@@ -187,7 +187,8 @@ pub(super) fn folder(s: &mut State, prefix: &str, tx: &mut rune::Tx) {
 }
 fn copy(s: &State, tx: &mut rune::Tx) {
     let b = &s.browser;
-    tx.copy(
+    copy_text(
+        tx,
         b.order
             .iter()
             .filter(|k| b.selection.names.contains(*k))
@@ -263,11 +264,7 @@ pub(super) fn header(s: &State) -> Option<El> {
         return Some(
             base.child(label(progress.description(), 13., FG))
                 .child(spacer())
-                .child(button("Stop", |s| {
-                    if let Some(p) = &s.batch {
-                        p.cancel()
-                    }
-                })),
+                .child(button("Stop", |s| s.stop_batch())),
         );
     }
     if let Some(msg) = &sel.message {

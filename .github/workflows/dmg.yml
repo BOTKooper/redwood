@@ -84,23 +84,75 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and test the web server image
+        run: |
+          docker build --tag "redwood:$ARCH" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "redwood:$ARCH")" = "linux/$ARCH"
+          bash tests/docker.sh "redwood:$ARCH"
+      - if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+        run: docker save --output "redwood-$ARCH.tar" "redwood:$ARCH"
+      - if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Redwood-container-${{ matrix.arch }}
+          path: redwood-${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: Redwood-*
           merge-multiple: true
-      - name: Verify and publish release
+      - name: Verify desktop packages and publish the multi-platform image to GHCR
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum --check *.dmg.sha256 *.tar.gz.sha256 *.AppImage.sha256
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          version="$image:$GITHUB_REF_NAME"
+          for arch in amd64 arm64; do
+            docker load --input "redwood-$arch.tar"
+            docker tag "redwood:$arch" "$version-$arch"
+            docker push "$version-$arch"
+          done
+          tags=(--tag "$version")
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags+=(--tag "$image:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$version-amd64" "$version-arm64"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Redwood $GITHUB_REF_NAME" --generate-notes \
-            --notes "On Linux x86_64, make the AppImage executable and launch it, or extract the tar.gz and run bin/redwood. On Apple Silicon, open the DMG and drag Redwood to Applications. The Mac build is ad hoc signed and has not been notarized by Apple." \
+            --notes "Linux x86_64: AppImage or tarball. Apple Silicon: DMG, ad hoc signed and unnotarized. [Run the web server in Docker]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/docker.md) with \`ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_REF_NAME\`." \
             *.dmg *.dmg.sha256 *.tar.gz *.tar.gz.sha256 *.AppImage *.AppImage.sha256

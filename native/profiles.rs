@@ -1,7 +1,6 @@
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use redis::IntoConnectionInfo;
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -10,16 +9,7 @@ use url::Url;
 
 const LOCAL: &str = "redis://127.0.0.1:6379/0";
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
-pub struct Profile {
-    pub name: String,
-    pub url: String,
-    #[serde(default)]
-    pub read_only: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ssh: Option<String>,
-}
-
+pub use crate::protocol::Profile;
 pub struct Profiles {
     pub saved: Vec<Profile>,
     pub selected: Option<usize>,
@@ -34,7 +24,7 @@ pub struct Profiles {
     file: Result<PathBuf, String>,
 }
 
-fn location() -> Result<PathBuf> {
+pub(crate) fn location() -> Result<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     profile_path(home.as_deref(), config.as_deref())

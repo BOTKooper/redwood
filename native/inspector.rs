@@ -18,7 +18,7 @@ enum Mode {
 #[derive(Default)]
 pub struct Inspector {
     detail: Detail,
-    expires: Option<std::time::Instant>,
+    expires: Option<web_time::Instant>,
     mode: Mode,
     name: TextEdit,
     prefix: String,
@@ -172,7 +172,7 @@ impl Inspector {
         let Some(deadline) = self.expires else {
             return formatted;
         };
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let ttl = if now >= deadline {
             -2
         } else {
@@ -247,7 +247,7 @@ impl Inspector {
             }
         }
         let expires = u64::try_from(detail.ttl).ok().and_then(|seconds| {
-            std::time::Instant::now().checked_add(std::time::Duration::from_secs(seconds + 1))
+            web_time::Instant::now().checked_add(std::time::Duration::from_secs(seconds + 1))
         });
         *self = Self {
             expires,
@@ -497,12 +497,15 @@ fn copy(i: &Inspector, title: &'static str) -> El {
     )
     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
         let i = &mut s.current.inspector;
-        tx.copy(match title {
-            "Copy key" => &i.detail.key,
-            "Copy field" | "Copy member" | "Copy ID" | "Copy index" => &i.field.text,
-            "Copy full value" => i.original().strip_prefix("text:").unwrap_or(i.original()),
-            _ => &i.value.text,
-        });
+        copy_text(
+            tx,
+            match title {
+                "Copy key" => &i.detail.key,
+                "Copy field" | "Copy member" | "Copy ID" | "Copy index" => &i.field.text,
+                "Copy full value" => i.original().strip_prefix("text:").unwrap_or(i.original()),
+                _ => &i.value.text,
+            },
+        );
         i.copied = Some(title);
     })
 }
@@ -512,11 +515,20 @@ fn ttl(seconds: i64) -> String {
         -1 => "No expiry".into(),
         -3 => "TTL unavailable".into(),
         ..=-2 => "Expired".into(),
-        0..=59 => format!("{seconds}s left"),
-        60..=3599 => format!("{}m {}s left", seconds / 60, seconds % 60),
-        3600..=86399 => format!("{}h {}m left", seconds / 3600, seconds / 60 % 60),
-        _ => format!("{}d {}h left", seconds / 86400, seconds / 3600 % 24),
+        0..=3599 => format!("{:02}m {:02}s left", seconds / 60, seconds % 60),
+        3600..=86399 => format!("{:02}h {:02}m left", seconds / 3600, seconds / 60 % 60),
+        _ => format!("{:02}d {:02}h left", seconds / 86400, seconds / 3600 % 24),
     }
+}
+
+fn ttl_label(seconds: i64) -> El {
+    if seconds < 0 {
+        return label(ttl(seconds), 12., MUTED);
+    }
+    // Reserve room for the widest unit pair so Set TTL stays put at rollovers.
+    label(ttl(seconds), 12., FG)
+        .font_features([(*b"tnum", 1)])
+        .min_w(80.)
 }
 
 fn separator() -> El {
@@ -561,36 +573,86 @@ pub fn opening(key: &str, kind: &str, slow: bool) -> El {
         .child(heading().child(key_line(key, kind)).child(meta))
 }
 
-fn header(i: &Inspector, read_only: bool) -> El {
+fn si_bytes(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = "B";
+    for next in ["kB", "MB", "GB", "TB", "PB", "EB"] {
+        // Promote a rounded 1000 to the next unit.
+        if value < 999.995 {
+            break;
+        }
+        value /= 1000.;
+        unit = next;
+    }
+    format!("{} {unit}", (value * 100.).round() / 100.)
+}
+
+fn value_size(d: &Detail, raw: bool) -> El {
+    let n = d.len;
+    if d.kind != "string" {
+        let unit = match (d.kind.as_str(), n) {
+            ("hash", 1) => "field",
+            ("hash", _) => "fields",
+            (_, 1) => "entry",
+            _ => "entries",
+        };
+        return label(format!("{n} {unit}"), 12., MUTED);
+    }
+    let (size, hint) = if raw {
+        let unit = if n == 1 { "byte" } else { "bytes" };
+        (format!("{n} {unit}"), "Show size in SI units")
+    } else {
+        (si_bytes(n), "Show exact byte count")
+    };
+    interactive(
+        row()
+            .key("value-size")
+            .role("button")
+            .label(&size)
+            .help(hint)
+            .h(26.)
+            .px(5.)
+            .mx(-5.)
+            .radius(4.)
+            .center()
+            .on_press(|s: &mut State| s.show_raw_bytes = !s.show_raw_bytes),
+    )
+    .child(label(size, 12., MUTED))
+}
+
+fn header(s: &State) -> El {
+    let i = &s.inspector;
     let d = &i.detail;
     let browse = i.mode == Mode::Browse && !i.dirty();
-    let editable = browse && !read_only;
+    let editable = browse && !s.read_only;
     let mut line = key_line(&d.key, &d.kind).child(copy(i, "Copy key"));
-    if editable {
+    let mut actions = row().w_full().items_center().h(36.).gap(8.);
+    if editable && compact() {
+        actions = actions
+            .child(action("Rename", MUTED, open(Mode::Rename)))
+            .child(separator())
+            .child(action("Delete", RED, open(Mode::Delete)).key("delete-key"));
+    } else if editable {
         line = line
             .child(action("Rename", MUTED, open(Mode::Rename)))
             .child(separator())
             .child(action("Delete", RED, open(Mode::Delete)).key("delete-key"));
     }
-    let unit = match (d.kind.as_str(), d.len) {
-        ("string", 1) => "byte",
-        ("string", _) => "bytes",
-        ("hash", 1) => "field",
-        ("hash", _) => "fields",
-        (_, 1) => "entry",
-        _ => "entries",
-    };
     let mut meta = row()
         .items_center()
         .w_full()
         .h(26.)
-        .gap(10.)
+        .gap(if compact() { 5. } else { 10. })
         .child(bold(&d.kind, 12., tint(&d.kind)))
         .child(separator())
-        .child(label(format!("{} {unit}", d.len), 12., MUTED))
+        .child(value_size(d, s.show_raw_bytes))
         .child(separator())
-        .child(label(ttl(d.ttl), 12., if d.ttl >= 0 { FG } else { MUTED }));
-    if editable {
+        .child(ttl_label(d.ttl));
+    if editable && compact() {
+        actions = actions
+            .child(spacer())
+            .child(action("Set TTL", ACCENT, open(Mode::Expire)));
+    } else if editable {
         meta = meta.child(action("Set TTL", ACCENT, open(Mode::Expire)));
     }
     if browse {
@@ -600,7 +662,12 @@ fn header(i: &Inspector, read_only: bool) -> El {
                 page(s, Navigation::Reload)
             }));
     }
-    heading().child(line).child(meta)
+    let head = heading().child(line).child(meta);
+    if editable && compact() {
+        head.child(actions)
+    } else {
+        head
+    }
 }
 
 fn confirm(i: &Inspector) -> El {
@@ -712,6 +779,7 @@ fn form_row(title: &str, field: El) -> El {
         .child(field.w(0.).min_w(0.).grow(1.))
 }
 fn create_form(i: &Inspector) -> El {
+    let mut first = None;
     let mut kinds = row()
         .role("radiogroup")
         .focus_group()
@@ -730,6 +798,17 @@ fn create_form(i: &Inspector) -> El {
         ("zset", "Sorted set"),
         ("stream", "Stream"),
     ] {
+        if compact() && kind == "set" {
+            first = Some(kinds);
+            kinds = row()
+                .w_full()
+                .h(40.)
+                .gap(1.)
+                .padding(2.)
+                .radius(6.)
+                .fill(BG)
+                .border(1., LINE);
+        }
         let selected = i.detail.kind == kind;
         let segment = interactive(
             row()
@@ -785,7 +864,16 @@ fn create_form(i: &Inspector) -> El {
         .fill(PANEL)
         .child(bold("New key", 16., FG).mx(18.).mb(3.))
         .child(form_row("Key name", name))
-        .child(form_row("Type", kinds))
+        .child(if let Some(first) = first {
+            col()
+                .w_full()
+                .px(18.)
+                .gap(4.)
+                .child(first.h(40.).w_full())
+                .child(kinds)
+        } else {
+            form_row("Type", kinds)
+        })
 }
 
 const LEADING: f32 = 21.;
@@ -897,9 +985,13 @@ fn toggle_json(s: &mut State, tx: &mut rune::Tx) {
     let source = i.original().to_owned();
     let (sender, receiver) = std::sync::mpsc::channel();
     i.chunk.as_mut().unwrap().formatting = Some(receiver);
-    std::thread::spawn(move || {
+    let format = move || {
         let _ = sender.send(format_document(&source, 256 * 1024 * 1024));
-    });
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::spawn(format);
+    #[cfg(target_arch = "wasm32")]
+    format();
     tx.wake_after(std::time::Duration::from_millis(32));
 }
 
@@ -1043,7 +1135,7 @@ pub fn document_shortcut(i: &mut Inspector, e: &rune::KeyEvent, tx: &mut rune::T
         return false;
     }
     let doc = i.chunk.as_ref().unwrap().displayed(i.original());
-    tx.copy(&doc[prefix(doc)..]);
+    copy_text(tx, &doc[prefix(doc)..]);
     true
 }
 
@@ -1198,6 +1290,11 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
             .child(code(i, &i.value.text, false, c.json, cx))
             .child(bottom);
     }
+    let mut search = None;
+    if compact() {
+        search = Some(tools);
+        tools = row().w_full().h(42.).px(10.).items_center().gap(6.);
+    }
     if !readonly {
         tools = tools.child(
             button("Edit", |_| {})
@@ -1266,6 +1363,30 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
         );
     let doc = c.displayed(source);
     let count = (doc.len() - prefix(doc)).div_ceil(BLOCK);
+    #[cfg(target_arch = "wasm32")]
+    if compact() && doc.len() <= 2 * 1024 * 1024 {
+        let viewport = mobile::cached(
+            "document",
+            format!("{}:{}", c.id, c.pretty),
+            format!("{:?}", c.hit),
+            || {
+                let start = prefix(doc);
+                let hit = c.hit.as_ref().map(|h| {
+                    (
+                        doc[start..h.start].encode_utf16().count(),
+                        doc[h.clone()].encode_utf16().count(),
+                    )
+                });
+                (&doc[start..], c.json, hit)
+            },
+        );
+        let frame = if let Some(search) = search {
+            frame.child(search)
+        } else {
+            frame
+        };
+        return frame.child(tools).child(viewport).child(bottom);
+    }
     let viewport = col()
         .w_full()
         .grow(1.)
@@ -1300,6 +1421,11 @@ fn chunk_editor(i: &Inspector, c: &Chunk, cx: &Cx<State>, readonly: bool) -> El 
                 )
                 .virtual_rows_version((c.id, c.pretty)),
         );
+    let frame = if let Some(search) = search {
+        frame.child(search)
+    } else {
+        frame
+    };
     frame.child(tools).child(viewport).child(bottom)
 }
 
@@ -1395,6 +1521,15 @@ fn editor(i: &Inspector, cx: &Cx<State>, read_only: bool) -> El {
             .child(separator())
             .child(label(format, 12., MUTED))
             .child(spacer());
+        if compact() && json && !readonly {
+            tools = row()
+                .w_full()
+                .h(42.)
+                .px(12.)
+                .items_center()
+                .gap(8.)
+                .border_sides([1., 0., 1., 0.], LINE);
+        }
         if json && !readonly {
             tools = tools.child(action("Format JSON", ACCENT, format_json).key("format-value"));
         }
@@ -1418,7 +1553,11 @@ fn editor(i: &Inspector, cx: &Cx<State>, read_only: bool) -> El {
         .center_y()
         .gap(8.)
         .border_sides([1., 0., 0., 0.], LINE);
-    if i.dirty() && i.mode != Mode::Create {
+    if compact() {
+        if i.dirty() {
+            actions = actions.child(el().size(6., 6.).radius(3.).fill(ACCENT));
+        }
+    } else if i.dirty() && i.mode != Mode::Create {
         actions = actions
             .child(el().size(6., 6.).radius(3.).fill(ACCENT))
             .child(label("Unsaved changes", 12., MUTED));
@@ -1483,6 +1622,18 @@ static REMOVE_ENTRY: rune::Icon = rune::Icon {
     view: 24.,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M4 6H20 M9 6V3H15V6 M6 6L7 21H17L18 6 M10 10V17 M14 10V17"/>"#,
 };
+#[cfg(target_arch = "wasm32")]
+pub fn mobile_action(s: &mut State, op: &str, n: usize) {
+    let i = &s.inspector;
+    if i.mode != Mode::Browse || n >= i.detail.rows.len() {
+        return;
+    }
+    match op {
+        "entry" => open(Mode::Entry(n))(s),
+        "remove" if !s.read_only => open(Mode::Remove(n))(s),
+        _ => {}
+    }
+}
 fn table(i: &Inspector, read_only: bool) -> El {
     let d = &i.detail;
     let (left, right) = match d.kind.as_str() {
@@ -1547,11 +1698,18 @@ fn table(i: &Inspector, read_only: bool) -> El {
             stick_bottom: false,
         });
     let mut count = 0;
+    #[cfg(target_arch = "wasm32")]
+    let mut visible = Vec::new();
     for (n, (a, b)) in d.rows.iter().enumerate() {
         if !a.contains(&i.filter.text) && !b.contains(&i.filter.text) {
             continue;
         }
         count += 1;
+        #[cfg(target_arch = "wasm32")]
+        if compact() {
+            visible.push((n, preview(a), preview(b)));
+            continue;
+        }
         let target = format!("{left} {}", preview(a));
         let mut entry = row()
             .key(format!("entry-{n}"))
@@ -1607,6 +1765,14 @@ fn table(i: &Inspector, read_only: bool) -> El {
     if count == 0 {
         rows = rows.child(label("No matches on this page", 13., MUTED).padding(18.));
     }
+    #[cfg(target_arch = "wasm32")]
+    if compact() && count > 0 {
+        rows = mobile::panel(
+            "collection",
+            serde_json::to_string(&(&d.key, &i.filter.text, i.cursors.len())).unwrap(),
+            (read_only, &d.kind, visible),
+        );
+    }
     let mut pages = row()
         .w_full()
         .h(42.)
@@ -1660,7 +1826,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             MUTED,
         ));
     }
-    pane = pane.child(header(i, s.read_only));
+    pane = pane.child(header(s));
     pane.child(match i.mode {
         Mode::Rename | Mode::Expire => metadata_form(i)
             .padding(18.)
@@ -2137,6 +2303,108 @@ mod tests {
         i.begin(Mode::Browse);
         assert!(!i.dirty());
         assert_eq!(i.value.text, "before");
+    }
+
+    #[test]
+    fn string_sizes_use_decimal_units() {
+        assert_eq!(si_bytes(0), "0 B");
+        assert_eq!(si_bytes(999), "999 B");
+        assert_eq!(si_bytes(1_000), "1 kB");
+        assert_eq!(si_bytes(1_536), "1.54 kB");
+        assert_eq!(si_bytes(999_999), "1 MB");
+        assert_eq!(si_bytes(1_250_000), "1.25 MB");
+    }
+
+    #[test]
+    fn byte_toggle_works_read_only_and_survives_key_changes() {
+        let mut state = State {
+            current: Session {
+                read_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        state.inspector.load(Detail {
+            kind: "string".into(),
+            len: 1_536,
+            ..Default::default()
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            |s, _| header(s),
+            (420., 100.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        let size = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("value-size"))
+                .and_then(|e| e.label)
+                .unwrap()
+        };
+        rt.frame(0.);
+        assert_eq!(size(&rt), "1.54 kB");
+        rt.click("value-size");
+        assert_eq!(size(&rt), "1536 bytes");
+        rt.state.inspector.load(Detail {
+            key: "next".into(),
+            kind: "string".into(),
+            len: 1,
+            ..Default::default()
+        });
+        rt.invalidate();
+        rt.frame(0.);
+        assert_eq!(size(&rt), "1 byte");
+        rt.click("value-size");
+        assert_eq!(size(&rt), "1 B");
+        rt.state.inspector.detail.kind = "hash".into();
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("value-size").is_none());
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("1 field"))
+        );
+    }
+
+    #[test]
+    fn countdown_digits_and_set_ttl_stay_aligned() {
+        let mut rt = rune::Runtime::new(
+            State::default(),
+            |s, _| {
+                col()
+                    .child(header(s))
+                    // Measure the text separately from the space reserved for unit changes.
+                    .child(row().child(ttl_label(s.inspector.detail.ttl).min_w(0.).key("digits")))
+            },
+            (690., 180.),
+            rune::Env {
+                system_dark: true,
+                scale: 1.,
+            },
+        );
+        let mut positions = |seconds| {
+            rt.state.inspector.detail.ttl = seconds;
+            rt.invalidate();
+            rt.frame(0.);
+            let button = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.label.as_deref() == Some("Set TTL"))
+                .unwrap();
+            (rt.find("digits").unwrap().0, button.rect[0])
+        };
+        let initial = positions(3599);
+        for seconds in [3591, 3590, 3589, 600, 599, 60, 59, 10, 9, 0] {
+            assert_eq!(positions(seconds), initial, "{}", ttl(seconds));
+        }
+        for seconds in [3600, 86399, 86400] {
+            assert_eq!(positions(seconds).1, initial.1, "{}", ttl(seconds));
+        }
     }
 
     #[test]

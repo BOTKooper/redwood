@@ -1,0 +1,9 @@
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!rust-toolchain.toml
+!scripts/build-web.sh
+!assets/redwood.png
+!native/
+!web/
