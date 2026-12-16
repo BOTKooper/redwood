@@ -60,4 +60,4 @@ For a layout check with sample data, run `cargo run -- --scene browser --snap /t
 
 ## Releases
 
-Update the version in `Cargo.toml` and `Cargo.lock`, then push the matching `v` tag. The [release workflow](../.github/workflows/dmg.yml) builds desktop packages and tests the Docker image. Only version tags publish to GitHub Releases and GHCR. After the first release, set the [package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) to public so people can pull the image without signing in.
+Update the version in `Cargo.toml` and `Cargo.lock`, then push the matching `v` tag. The [release workflow](../.github/workflows/dmg.yml) builds desktop packages and tests the Docker images on native AMD64 and ARM64 runners. Only version tags publish to GitHub Releases and GHCR. After the first release, set the [package visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) to public so people can pull the image without signing in.

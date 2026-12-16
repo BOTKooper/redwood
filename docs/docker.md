@@ -1,6 +1,6 @@
 # Run Redwood in Docker
 
-The Linux amd64 image starts the web server on port 8080. Save this as `compose.yaml` and run `docker compose up -d`.
+Docker selects the Linux AMD64 or ARM64 image for your machine. Both serve Redwood on port 8080. Save this as `compose.yaml` and run `docker compose up -d`.
 
 ```yaml
 services:
