@@ -70,3 +70,37 @@ test("failed restoration discards queued operations and explicit disconnect clea
     Socket.last.open();
     assert.deepEqual(Socket.last.sent,[{Connect:1}]);
 });
+test("Stop removes an unsent batch at every stage of reconnect", () => {
+    for (const stage of ["opening", "connecting", "selecting"]) {
+        const {socket,send,results} = setup();
+        send({Select:[5,true]});
+        socket.receive({Selected:[5,null]});
+        results.length = 0;
+        socket.close();
+        send({Batch:[["a","b"],"Delete"]});
+        const fresh = Socket.last;
+        if (stage === "opening") send("Cancel");
+        fresh.open();
+        if (stage === "connecting") send("Cancel");
+        fresh.receive({Connected:[{},0,false,null]});
+        if (stage === "selecting") send("Cancel");
+        fresh.receive({Selected:[5,null]});
+        assert.deepEqual(fresh.sent,[{Connect:0},{Select:[5,true]}]);
+        assert.equal(results.length,1);
+        assert.deepEqual(results[0].Ok.Batch,{
+            action:"Delete", total:2, done:[], error:"Stopped before sending.",
+        });
+        fresh.close();
+        assert.equal(results.length,1);
+    }
+});
+test("Stop forwards cancellation for a dispatched batch without expecting another reply", () => {
+    const {socket,send,results} = setup();
+    const batch = {Batch:[["a"],{Expire:60}]};
+    send(batch);
+    send("Cancel");
+    assert.deepEqual(socket.sent,[{Connect:0},batch,"Cancel"]);
+    socket.receive({Batch:{action:{Expire:60},total:1,done:[],error:"Stopped."}});
+    socket.close();
+    assert.equal(results.length,1);
+});

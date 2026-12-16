@@ -48,7 +48,15 @@ class Client {
     send(message) {
         if (message === '"Disconnect"') return this.close();
         if (message === '"Cancel"') {
-            if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(message);
+            // A batch still waiting for reconnect can be stopped before any key changes.
+            const index = this.queue.findIndex(msg => msg.startsWith('{"Batch":'));
+            if (index !== -1) {
+                const [queued] = this.queue.splice(index, 1);
+                const {Batch:[keys, action]} = JSON.parse(queued);
+                this.reply(JSON.stringify({Ok:{Batch:{action, total:keys.length, done:[], error:"Stopped before sending."}}}));
+            } else if (this.socket?.readyState === WebSocket.OPEN && !this.restoring) {
+                this.socket.send(message);
+            }
             return;
         }
         this.queue.push(message);
