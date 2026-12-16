@@ -22,6 +22,8 @@ instance=$(curl -fsS -o /dev/null -w '%header{x-redwood-instance}' "$url/profile
 curl -fsS -o /dev/null "$url/profiles" -H "Origin: $url" -H "x-redwood-instance: $instance" \
     -H 'Content-Type: application/json' --data '{"name":"Test","url":"redis://redis:6379","read_only":true}'
 test "$(docker exec "$container" stat -c %a /data/connections.json)" = 600
-docker rm -f "$container" >/dev/null
+docker stop --timeout 3 "$container" >/dev/null
+test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" != 137
+docker rm "$container" >/dev/null
 start_redwood
 curl -fsS "$url/profiles" | jq -e 'length == 1 and .[0].name == "Test"'

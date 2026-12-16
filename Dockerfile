@@ -14,7 +14,7 @@ RUN scripts/build-web.sh
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates libssl3t64 openssh-client \
+    ca-certificates libssl3t64 openssh-client tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home redwood \
     && install -d -m 0700 -o redwood -g redwood /data
@@ -22,5 +22,5 @@ COPY --from=build /src/target/dual/release/redwood /usr/local/bin/redwood
 USER redwood
 ENV REDWOOD_DATA_DIR=/data
 EXPOSE 8080
-ENTRYPOINT ["redwood", "--serve"]
+ENTRYPOINT ["/usr/bin/tini", "--", "redwood", "--serve"]
 CMD ["--host", "0.0.0.0", "--port", "8080"]
